@@ -1143,7 +1143,7 @@ struct ShowCard: View {
         for series in cachedSeries { for episode in series.episodes where cachedSeriesOfEpisode[episode.id] == nil { cachedSeriesOfEpisode[episode.id] = series.id } }
         cachedOrder = [:]
     }
-    /// Oldest series first, extras after their series (Start watching begins at the first of these).
+    /// Oldest series first, extras after their series.
     func series(of show: CatalogueShow) -> [CatalogueSeries] { refresh(show); return cachedSeries }
     /// The series tabs, in the episode sort's direction: newest series leftmost under Newest first.
     func tabs(of show: CatalogueShow) -> [CatalogueSeries] { refresh(show); return newestFirst ? cachedNewestSeries : cachedSeries }
@@ -1178,10 +1178,13 @@ struct CatalogueShowView: View {
     @Environment(\.beebTabActive) private var tabActive
     @Environment(\.beebFocusMemory) private var focusMemory
     /// What the big button should open: resume the part-watched episode, the next one after a finished one,
-    /// or the first episode of the oldest series.
+    /// or the first episode of the selected series tab (the leftmost tab, so the newest series under Newest first),
+    /// so it always matches the grid below.
     private var watchTarget: (label: String, programme: Programme, subtitle: String)? {
         if let target = historyTarget { return target }
-        guard let series = orderedSeries.first, let first = state.episodes(of: series, in: current).first else { return nil }
+        // The selected tab's first episode in story order, whichever way the grid is sorted (Newest first lists
+        // it last), and only one this profile can play.
+        guard let first = playableEpisodes(of: selectedSeriesID).first else { return nil }
         return ("Start watching", first.programme, first.subtitle)
     }
     /// Resume the part-watched episode, or the next one after a finished one, from viewing history.
@@ -1216,12 +1219,15 @@ struct CatalogueShowView: View {
         if let target = historyTarget, let id = state.seriesIDOfEpisode(target.programme.id, in: current) { return id }
         return seriesTabs.first?.id
     }
-    var selectedEpisodes: [CatalogueEpisode] {
-        let id = selectedSeriesID
-        let group = orderedSeries.first { $0.id == id }
-        var episodes = group.map { state.episodes(of: $0, in: current) } ?? []
-        if state.newestFirst { episodes.reverse() }
+    /// A series' episodes oldest first, without those a kids profile can't play (BBC guidance).
+    private func playableEpisodes(of seriesID: String?) -> [CatalogueEpisode] {
+        guard let group = orderedSeries.first(where: { $0.id == seriesID }) else { return [] }
+        let episodes = state.episodes(of: group, in: current)
         return ProfileStore.shared.kidsMode ? episodes.filter { ($0.programme.guidance ?? "").isEmpty } : episodes
+    }
+    var selectedEpisodes: [CatalogueEpisode] {
+        let episodes = playableEpisodes(of: selectedSeriesID)
+        return state.newestFirst ? episodes.reversed() : episodes
     }
     /// Series tabs and the sort button sit between the header and the grid; Up must reach them rather than jump to Saved.
     var hasControlsAboveGrid: Bool { orderedSeries.count > 1 || selectedEpisodes.count > 1 }
