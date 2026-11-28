@@ -1257,7 +1257,10 @@ struct CatalogueShowView: View {
                                 Text(target.label == "Resume" ? "Continue" : target.label).font(.system(size: 22)).foregroundStyle(.secondary)
                                 Text(target.subtitle).font(.system(size: 30, weight: .semibold)).lineLimit(1)
                             }
-                        }.padding(.vertical, 8).focusSection()
+                        }.padding(.vertical, 8)
+                            // Full width, so Down from Saved (top right) lands here rather than on the tabs or the
+                            // right-hand sort button below, and Up from any tab or episode column comes back to it.
+                            .frame(maxWidth: .infinity, alignment: .leading).focusSection()
                     }
                 }.frame(maxWidth: .infinity, minHeight: 400, alignment: .bottomLeading)
                     .background { CinematicBackdrop(url: headerImage).padding(.horizontal, -60).padding(.top, -60) }
@@ -1309,7 +1312,9 @@ struct CatalogueShowView: View {
                     }
                 }
                 .background(alignment: .top) {
-                    WideBookmarkFocusGuide(destination: bookmarkFocus, enabled: !hasControlsAboveGrid && episodes.prefix(episodeColumns).contains { $0.id == focusedEpisode })
+                    // Only with nothing between the grid and Saved: the full-width Start watching / Resume row, when
+                    // there is one, is where Up from the first row belongs.
+                    WideBookmarkFocusGuide(destination: bookmarkFocus, enabled: !hasControlsAboveGrid && watchTarget == nil && episodes.prefix(episodeColumns).contains { $0.id == focusedEpisode })
                         .frame(height: 24).offset(y: -26)
                 }
                 if state.show != nil && episodes.isEmpty { Text("No episodes are currently available.").foregroundStyle(.secondary) }
