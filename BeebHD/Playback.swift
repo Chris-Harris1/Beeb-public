@@ -408,6 +408,7 @@ struct NativePlayer: UIViewControllerRepresentable {
         let controller = container.playerController
         controller.player = model.player
         controller.delegate = context.coordinator
+        container.matchDisplay(to: model.player)
         context.coordinator.container = container
         context.coordinator.close = closeScreen
         container.exitPlayer = closeScreen
@@ -566,11 +567,80 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
     }
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        // The stream may have been chosen before this view had a window: (re)apply now that it has one.
+        observeItems()
+        if let item = matchedPlayer?.currentItem { applyDisplayCriteria(for: item) }
         if let backGesture { view.window?.addGestureRecognizer(backGesture) }
+    }
+    override func viewWillDisappear(_ animated: Bool) {
+        // Hand the display back (e.g. 60 Hz SDR for the menus) when leaving the player.
+        stopMatchingDisplay()
+        super.viewWillDisappear(animated)
     }
     override func viewDidDisappear(_ animated: Bool) {
         if let backGesture { backGesture.view?.removeGestureRecognizer(backGesture) }
         super.viewDidDisappear(animated)
+    }
+
+    // MARK: Match Content (frame rate / dynamic range)
+    // AVPlayerViewController only switches the display mode by itself when it owns the screen. Here it is embedded
+    // in this container, so the container applies the stream's display criteria to the window itself; otherwise
+    // 25/50 fps BBC streams play at the Apple TV's default rate (e.g. 60 Hz) even with Match Content > Frame Rate on.
+    private var itemObservation: NSKeyValueObservation?
+    private var criteriaTask: Task<Void, Never>?
+    private var displayWindow: UIWindow?
+    private weak var matchedPlayer: AVPlayer?
+
+    func matchDisplay(to player: AVPlayer) {
+        playerController.appliesPreferredDisplayCriteriaAutomatically = false
+        matchedPlayer = player
+        observeItems()
+    }
+
+    private func observeItems() {
+        guard itemObservation == nil, let player = matchedPlayer else { return }
+        itemObservation = player.observe(\.currentItem, options: [.initial, .new]) { [weak self] player, _ in
+            Task { @MainActor [weak self] in self?.applyDisplayCriteria(for: player.currentItem) }
+        }
+    }
+
+    private func applyDisplayCriteria(for item: AVPlayerItem?) {
+        criteriaTask?.cancel()
+        guard let item else { return }
+        criteriaTask = Task { @MainActor [weak self] in
+            // 1. What the stream declares (HLS FRAME-RATE / VIDEO-RANGE): known before the first frame, so the TV can
+            //    switch before playback starts.
+            if let declared = try? await item.asset.load(.preferredDisplayCriteria) {
+                guard !Task.isCancelled else { return }
+                self?.setDisplayCriteria(declared)
+            }
+            // 2. Then the video track's real frame rate once frames arrive, in case the playlist didn't state it.
+            //    Setting criteria the display already matches doesn't switch it again.
+            for _ in 0..<60 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled, let self else { return }
+                guard let video = item.tracks.first(where: { $0.assetTrack?.mediaType == .video }),
+                      video.currentVideoFrameRate > 0, let track = video.assetTrack else { continue }
+                if let format = try? await track.load(.formatDescriptions).first, !Task.isCancelled {
+                    self.setDisplayCriteria(AVDisplayCriteria(refreshRate: video.currentVideoFrameRate, formatDescription: format))
+                }
+                return
+            }
+        }
+    }
+
+    private func setDisplayCriteria(_ criteria: AVDisplayCriteria) {
+        guard let window = view.window ?? displayWindow else { return }
+        displayWindow = window
+        let manager = window.avDisplayManager
+        if manager.isDisplayCriteriaMatchingEnabled { manager.preferredDisplayCriteria = criteria }
+    }
+
+    private func stopMatchingDisplay() {
+        criteriaTask?.cancel(); criteriaTask = nil
+        itemObservation?.invalidate(); itemObservation = nil
+        (view.window ?? displayWindow)?.avDisplayManager.preferredDisplayCriteria = nil
+        displayWindow = nil
     }
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         gestureRecognizer !== backGesture && otherGestureRecognizer !== backGesture
