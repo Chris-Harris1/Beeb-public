@@ -1,0 +1,85 @@
+# Build an unsigned tvOS IPA on a GitHub-hosted Mac (no Mac needed locally) and publish it as a release.
+#
+# Uses the project's own ./build.sh unsigned mode (CODE_SIGNING_ALLOWED=NO) and scripts/check-unsigned-ipa.py.
+# No Apple credentials are involved: the IPA is unsigned. Sign and install it with a sideloading tool such as
+# atvloadly (point it at this repository in "Source" mode, or at the release asset's URL).
+#
+# Every push to any branch, or a manual run (Actions > Build unsigned IPA > Run workflow), creates a release
+# tagged dev-<run number> with the IPA and its SHA-256, and keeps only the newest 5 dev releases.
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: ["**"]
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # create the dev release
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      # Build from a neutral path: Xcode records source/build paths in the binary, and the project's checker
+      # rejects home-folder paths such as /Users/runner/ (see PUBLIC-RELEASE.md).
+      SRC: /tmp/beeb-src
+      BEEB_BUILD_DIR: /tmp/beeb-build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode and tvOS SDK
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i tvos
+
+      - name: Copy the source to a neutral path
+        run: rsync -a --exclude .git ./ "$SRC/"
+
+      - name: Build (unsigned)
+        run: cd "$SRC" && ./build.sh
+
+      - name: Check the IPA is unsigned and well-formed
+        run: python3 "$SRC/scripts/check-unsigned-ipa.py" "$BEEB_BUILD_DIR/BeebHD-unsigned.ipa"
+
+      - name: Name and checksum
+        id: out
+        run: |
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+            "$BEEB_BUILD_DIR/DerivedData/Build/Products/Release-appletvos/BeebHD.app/Info.plist")
+          short=${GITHUB_SHA::7}
+          branch=${GITHUB_REF_NAME//\//-}
+          name="Beeb-${version}-dev${GITHUB_RUN_NUMBER}-${branch}-${short}-unsigned.ipa"
+          mkdir -p dist
+          cp "$BEEB_BUILD_DIR/BeebHD-unsigned.ipa" "dist/$name"
+          (cd dist && shasum -a 256 "$name" > "${name%.ipa}.sha256")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          echo "branch=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.out.outputs.name }}
+          path: dist/*
+          retention-days: 14
+
+      - name: Publish dev release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="dev-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "Beeb ${{ steps.out.outputs.version }} dev build ${GITHUB_RUN_NUMBER} (${{ steps.out.outputs.branch }} @ ${{ steps.out.outputs.short }})" \
+            --notes "Unsigned development build from branch \`${{ steps.out.outputs.branch }}\`, commit ${GITHUB_SHA}. Must be signed before installation (e.g. atvloadly). Not an official Beeb release." \
+            --latest
+          # keep the newest 5 dev releases (and their tags)
+          gh release list --limit 100 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("dev-"))] | sort_by(.createdAt) | reverse | .[5:] | .[].tagName' |
+          while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
