@@ -573,7 +573,8 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
         if let backGesture { view.window?.addGestureRecognizer(backGesture) }
     }
     override func viewWillDisappear(_ animated: Bool) {
-        // Hand the display back (e.g. 60 Hz SDR for the menus) when leaving the player.
+        // Leaving the player: drop our preference so tvOS returns to the format chosen in
+        // Settings > Video and Audio > Format on this Apple TV (nothing here assumes a particular rate).
         stopMatchingDisplay()
         super.viewWillDisappear(animated)
     }
@@ -585,7 +586,8 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
     // MARK: Match Content (frame rate / dynamic range)
     // AVPlayerViewController only switches the display mode by itself when it owns the screen. Here it is embedded
     // in this container, so the container applies the stream's display criteria to the window itself; otherwise
-    // 25/50 fps BBC streams play at the Apple TV's default rate (e.g. 60 Hz) even with Match Content > Frame Rate on.
+    // 25/50 fps BBC streams play at the Apple TV's configured format (often 60 Hz) even with Match Content > Frame
+    // Rate on. Setting nil afterwards hands the display back to that configured format.
     private var itemObservation: NSKeyValueObservation?
     private var criteriaTask: Task<Void, Never>?
     private var displayWindow: UIWindow?
