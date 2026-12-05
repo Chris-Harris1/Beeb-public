@@ -593,49 +593,92 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
     private var displayWindow: UIWindow?
     private weak var matchedPlayer: AVPlayer?
 
+    // DIAGNOSTICS (debug branch only): on-screen trace of each Match Content step.
+    private let diagLabel = UILabel()
+    private var diagLines: [String] = []
+    private func diag(_ text: String) {
+        let t = String(format: "%.1f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000))
+        diagLines.append("\(t) \(text)")
+        diagLabel.text = diagLines.suffix(14).joined(separator: "\n")
+        if diagLabel.superview == nil, isViewLoaded {
+            diagLabel.numberOfLines = 0
+            diagLabel.font = .monospacedSystemFont(ofSize: 20, weight: .regular)
+            diagLabel.textColor = .yellow
+            diagLabel.backgroundColor = UIColor.black.withAlphaComponent(0.7)
+            diagLabel.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(diagLabel)
+            NSLayoutConstraint.activate([diagLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 60),
+                                         diagLabel.topAnchor.constraint(equalTo: view.topAnchor, constant: 40),
+                                         diagLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 1500)])
+        }
+        if isViewLoaded { view.bringSubviewToFront(diagLabel) }
+    }
+
     func matchDisplay(to player: AVPlayer) {
         playerController.appliesPreferredDisplayCriteriaAutomatically = false
         matchedPlayer = player
+        diag("matchDisplay: player attached, automatic=off")
         observeItems()
     }
 
     private func observeItems() {
         guard itemObservation == nil, let player = matchedPlayer else { return }
         itemObservation = player.observe(\.currentItem, options: [.initial, .new]) { [weak self] player, _ in
-            Task { @MainActor [weak self] in self?.applyDisplayCriteria(for: player.currentItem) }
+            Task { @MainActor [weak self] in
+                self?.diag("currentItem changed: \(player.currentItem == nil ? "nil" : "item")")
+                self?.applyDisplayCriteria(for: player.currentItem)
+            }
         }
     }
 
     private func applyDisplayCriteria(for item: AVPlayerItem?) {
         criteriaTask?.cancel()
         guard let item else { return }
+        if let url = (item.asset as? AVURLAsset)?.url { diag("asset: \(url.scheme ?? "?")://\(url.host ?? "?")\(url.path.suffix(40))") }
         criteriaTask = Task { @MainActor [weak self] in
-            // 1. What the stream declares (HLS FRAME-RATE / VIDEO-RANGE): known before the first frame, so the TV can
-            //    switch before playback starts.
-            if let declared = try? await item.asset.load(.preferredDisplayCriteria) {
+            do {
+                let declared = try await item.asset.load(.preferredDisplayCriteria)
                 guard !Task.isCancelled else { return }
+                self?.diag("declared: \(declared)")
                 self?.setDisplayCriteria(declared)
+            } catch {
+                self?.diag("declared: none (\(error.localizedDescription.prefix(60)))")
             }
-            // 2. Then the video track's real frame rate once frames arrive, in case the playlist didn't state it.
-            //    Setting criteria the display already matches doesn't switch it again.
-            for _ in 0..<60 {
+            for n in 0..<60 {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 guard !Task.isCancelled, let self else { return }
-                guard let video = item.tracks.first(where: { $0.assetTrack?.mediaType == .video }),
-                      video.currentVideoFrameRate > 0, let track = video.assetTrack else { continue }
-                if let format = try? await track.load(.formatDescriptions).first, !Task.isCancelled {
-                    self.setDisplayCriteria(AVDisplayCriteria(refreshRate: video.currentVideoFrameRate, formatDescription: format))
+                let tracks = item.tracks
+                let video = tracks.first(where: { $0.assetTrack?.mediaType == .video })
+                if n % 8 == 0 {
+                    self.diag("t\(n): status=\(item.status.rawValue) tracks=\(tracks.count) video=\(video != nil) assetTrack=\(video?.assetTrack != nil) fps=\(video?.currentVideoFrameRate ?? -1) size=\(Int(item.presentationSize.width))x\(Int(item.presentationSize.height))")
                 }
+                guard let video, video.currentVideoFrameRate > 0, let track = video.assetTrack else { continue }
+                do {
+                    let formats = try await track.load(.formatDescriptions)
+                    self.diag("track: fps=\(video.currentVideoFrameRate) formats=\(formats.count)")
+                    if let format = formats.first, !Task.isCancelled {
+                        self.setDisplayCriteria(AVDisplayCriteria(refreshRate: video.currentVideoFrameRate, formatDescription: format))
+                    }
+                } catch { self.diag("track formats: error \(error.localizedDescription.prefix(60))") }
                 return
             }
+            self?.diag("gave up waiting for a video frame rate")
         }
     }
 
     private func setDisplayCriteria(_ criteria: AVDisplayCriteria) {
-        guard let window = view.window ?? displayWindow else { return }
+        guard let window = view.window ?? displayWindow else { diag("set: NO WINDOW"); return }
         displayWindow = window
         let manager = window.avDisplayManager
-        if manager.isDisplayCriteriaMatchingEnabled { manager.preferredDisplayCriteria = criteria }
+        diag("set: matchingEnabled=\(manager.isDisplayCriteriaMatchingEnabled) switching=\(manager.isDisplayModeSwitchInProgress)")
+        if manager.isDisplayCriteriaMatchingEnabled {
+            manager.preferredDisplayCriteria = criteria
+            diag("set: applied \(criteria)")
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                self?.diag("after 1.5s: switching=\(manager.isDisplayModeSwitchInProgress) now=\(String(describing: manager.preferredDisplayCriteria))")
+            }
+        }
     }
 
     private func stopMatchingDisplay() {
