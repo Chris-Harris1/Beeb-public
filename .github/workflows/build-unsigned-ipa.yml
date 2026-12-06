@@ -5,7 +5,7 @@
 # atvloadly (point it at this repository in "Source" mode, or at the release asset's URL).
 #
 # Every push to any branch, or a manual run (Actions > Build unsigned IPA > Run workflow), creates a release
-# tagged dev-<run number> with the IPA and its SHA-256, and keeps only the newest 5 dev releases.
+# tagged dev-<5-digit run number> with the IPA and its SHA-256, and keeps only the newest 5 dev releases.
 name: Build unsigned IPA
 
 on:
@@ -69,16 +69,22 @@ jobs:
           retention-days: 14
 
       - name: Publish dev release
+        # Only the personal branch publishes releases (the Apple TVs install the newest one); other branches
+        # just keep the build as an artifact on the Actions run.
+        if: github.ref_name == 'personal'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="dev-${GITHUB_RUN_NUMBER}"
+          # Zero-padded: GitHub lists releases sorted by tag text, and sideloaders such as atvloadly take the
+          # first one, so dev-9 would outrank dev-11.
+          tag=$(printf 'dev-%05d' "$GITHUB_RUN_NUMBER")
           gh release create "$tag" dist/* \
             --target "$GITHUB_SHA" \
             --title "Beeb ${{ steps.out.outputs.version }} dev build ${GITHUB_RUN_NUMBER} (${{ steps.out.outputs.branch }} @ ${{ steps.out.outputs.short }})" \
             --notes "Unsigned development build from branch \`${{ steps.out.outputs.branch }}\`, commit ${GITHUB_SHA}. Must be signed before installation (e.g. atvloadly). Not an official Beeb release." \
             --latest
-          # keep the newest 5 dev releases (and their tags)
+          # keep the newest 5 padded dev releases; remove old unpadded ones (dev-9 etc.), which would sort first
           gh release list --limit 100 --json tagName,createdAt \
-            --jq '[.[] | select(.tagName | startswith("dev-"))] | sort_by(.createdAt) | reverse | .[5:] | .[].tagName' |
+            --jq '(map(select(.tagName | test("^dev-[0-9]{5}$"))) | sort_by(.createdAt) | reverse | .[5:] | .[].tagName),
+                  (.[] | select(.tagName | test("^dev-[0-9]{1,4}$")) | .tagName)' |
           while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
