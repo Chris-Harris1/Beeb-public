@@ -39,7 +39,7 @@ struct ContinueWatchingRow: View {
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 28) {
                         ForEach(visibleRecords) { record in
-                            Button { open(record) } label: { ContinueCard(record: record).frame(width: 390) }
+                            Button { open(record) } label: { ContinueCard(record: record).frame(width: CardMetrics.row) }
                                 .buttonStyle(ProgrammeCardStyle()).disabled(state.preparing || playback.loading).rememberSidebarFocus()
                                 .contextMenu { Button("Remove from Continue Watching") { history.remove(record.id) } }
                         }
@@ -110,11 +110,11 @@ struct ContinueCard: View {
                 }
                 .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
             Text(record.completed ? (record.nextEpisode == nil ? "Check for next episode" : "Up next") : "Resume · \(record.remainingMinutes) min left")
-                .font(.system(size: 21)).foregroundStyle(.secondary).lineLimit(1).padding(.top, 10)
+                .cardDetail().foregroundStyle(.secondary).lineLimit(1).padding(.top, 10)
             Text(record.show?.title ?? episode.programme.showTitle ?? episode.programme.title)
-                .font(.system(size: 28, weight: .semibold)).lineLimit(1)
+                .cardTitle().lineLimit(1)
                 .foregroundStyle(focused ? Color.white : Color.white.opacity(0.8))
-            Text(episode.subtitle).font(.system(size: 22)).foregroundStyle(.secondary).lineLimit(1)
+            Text(episode.subtitle).cardDetail().foregroundStyle(.secondary).lineLimit(1)
         }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
     }
 }

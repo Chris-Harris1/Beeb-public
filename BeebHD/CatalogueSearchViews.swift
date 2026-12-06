@@ -19,7 +19,7 @@ struct UHDCategoryView: View {
                         Label("Check for updates", systemImage:"arrow.clockwise")
                     }.disabled(index.loading).rememberSidebarFocus()
                 }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 330), spacing: 28)], spacing: 30) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: CardMetrics.row), spacing: 28)], spacing: 30) {
                     ForEach(shows) { show in
                         NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library, preferUHDSeries: true) } label: {
                             ShowCard(show: show)
@@ -87,7 +87,7 @@ struct CatalogueSearchView: View {
                 if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text("\(results.count) \(results.count == 1 ? "result" : "results")").font(.title3)
                     // The index is local, so one lazy grid instead of 30-at-a-time pages.
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 330), spacing: 28)], spacing: 30) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: CardMetrics.row), spacing: 28)], spacing: 30) {
                         ForEach(results) { show in
                             NavigationLink {
                                 CatalogueShowView(show: show, catalogue: catalogue, library: library)
@@ -105,7 +105,7 @@ struct CatalogueSearchView: View {
                         ScrollView(.horizontal) {
                             LazyHStack(spacing: 28) {
                                 ForEach(recentShows) { show in
-                                    NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show).frame(width: 380) }
+                                    NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show).frame(width: CardMetrics.row) }
                                         .buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
                                 }
                                 Button("Clear", systemImage: "xmark") {
@@ -119,7 +119,7 @@ struct CatalogueSearchView: View {
                         ScrollView(.horizontal) {
                             LazyHStack(spacing: 28) {
                                 ForEach(popular.shows) { show in
-                                    NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show).frame(width: 380) }
+                                    NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show).frame(width: CardMetrics.row) }
                                         .buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
                                 }
                             }.padding(.vertical, 20).padding(.horizontal, 8)

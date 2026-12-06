@@ -48,16 +48,9 @@ struct ProgrammeCard: View {
                 .opacity(progress?.completed == true && !focused ? 0.55 : 1)
                 .overlay(alignment: .topLeading) {
                     if progress?.completed == true {
-                        Label("WATCHED", systemImage: "checkmark").font(.system(size: 17, weight: .bold)).labelStyle(.titleAndIcon)
-                            .padding(.horizontal, 10).padding(.vertical, 5).foregroundStyle(.white)
-                            .background(Color(red: 0.12, green: 0.55, blue: 0.27), in: Capsule()).padding(10)
-                    }
-                }
-                .overlay(alignment: .topTrailing) {
-                    if programme.leavingSoon, progress?.completed != true {
-                        Text("LEAVING SOON").font(.system(size: 17, weight: .bold))
-                            .padding(.horizontal, 10).padding(.vertical, 5).foregroundStyle(.black)
-                            .background(Color.orange, in: Capsule()).padding(10)
+                        CardBadge(text: "WATCHED", systemImage: "checkmark", background: Color(red: 0.12, green: 0.55, blue: 0.27)).padding(10)
+                    } else if programme.leavingSoon {
+                        CardBadge(text: "LEAVING SOON", foreground: .black, background: .orange).padding(10)
                     }
                 }
                 .overlay(alignment: .bottom) {
@@ -72,11 +65,11 @@ struct ProgrammeCard: View {
                 }
                 .accessibilityValue(progress?.completed == true ? "Watched" : progress.map { $0.fraction > 0.02 ? "\(Int($0.fraction * 100))% watched" : "" } ?? "")
                 .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
-            Text(programme.episodeSubtitle ?? programme.title).font(.system(size: 28, weight: .semibold)).lineLimit(1)
+            Text(programme.episodeSubtitle ?? programme.title).cardTitle().lineLimit(1)
                 .foregroundStyle(focused ? Color.white : Color.white.opacity(0.75)).padding(.top, 8)
             let meta = programme.metadataLine
             if !meta.isEmpty {
-                Text(meta).font(.system(size: 20)).foregroundStyle(programme.leavingSoon ? Color.orange : Color.secondary).lineLimit(1)
+                Text(meta).cardDetail().foregroundStyle(programme.leavingSoon ? Color.orange : Color.secondary).lineLimit(1)
             }
             Text(programme.summary).font(.system(size: 22)).foregroundStyle(.secondary).lineLimit(2)
                 .frame(maxWidth: .infinity, minHeight: 56, maxHeight: 56, alignment: .topLeading)
@@ -230,10 +223,35 @@ struct DetailView: View {
 struct UHDListedBadge: View {
     var hdr = false
     var body: some View {
-        Text("4K").font(.system(size: 19, weight: .bold)).padding(.horizontal, 10).padding(.vertical, 5)
-            .background(.black.opacity(0.85)).foregroundStyle(.white).cornerRadius(6)
-            .accessibilityLabel("BBC lists a 4K version")
+        CardBadge(text: "4K").accessibilityLabel("BBC lists a 4K version")
     }
+}
+/// The two card widths used by every row and grid: ordinary cards, and the larger hero / On now card.
+enum CardMetrics {
+    static let row: CGFloat = 380
+    static let hero: CGFloat = 640
+}
+/// One badge style for every card (4K, WATCHED, LEAVING SOON, ON NOW): a small bold capsule, 10 pt in from a
+/// corner of the artwork. Status badges sit top left, 4K top right.
+struct CardBadge: View {
+    let text: String
+    var systemImage: String? = nil
+    var foreground: Color = .white
+    var background: Color = .black.opacity(0.8)
+    var body: some View {
+        HStack(spacing: 6) {
+            if let systemImage { Image(systemName: systemImage) }
+            Text(text)
+        }.font(.system(size: 17, weight: .bold)).foregroundStyle(foreground)
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(background, in: Capsule())
+    }
+}
+extension Text {
+    /// The title style for every card.
+    func cardTitle() -> Text { font(.system(size: 26, weight: .semibold)) }
+    /// The smaller secondary line under a card title.
+    func cardDetail() -> Text { font(.system(size: 21)) }
 }
 
 /// Clear action buttons retain the pink mark's contrast; focus uses a stronger
