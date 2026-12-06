@@ -76,6 +76,7 @@ struct DiscoveryAPI {
                     categories: [], expectedEpisodes: showID == episodeID ? 1 : 0, singleEpisode: showID == episodeID, episodes: [], indexedAt: nil)
                 show.portraitImage = CatalogueAPI.portraitImage(e["image"])
                 show.genreLabel = (e["labels"] as? [String: Any])?["category"] as? String
+                show.editorialLabel = CatalogueShow.editorialLabel(from: text(e["subtitle"], ["editorial"]))
                 shows.append(show)
                 let plainArtwork = text(e["image"], ["promotional", "default"])
                 let large = plainArtwork.replacingOccurrences(of: "{recipe}", with: "1920x1080")

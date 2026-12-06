@@ -883,6 +883,7 @@ private struct HomeProgrammeCard: View {
                 if let image = phase.image { image.resizable().scaledToFill() }
                 else { ZStack { Color(white: 0.12); Text(show.title).font(.title3).multilineTextAlignment(.center).padding(24) } }
             }.frame(width: 260, height: 390).clipped().cornerRadius(12)
+                .overlay(alignment: .topLeading) { if let label = show.editorialLabel { CardBadge(text: label, background: .pink).padding(10) } }
                 .accessibilityLabel(show.title)
         } else { ShowCard(show: show) }
     }
@@ -892,6 +893,7 @@ struct ShowCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ProgrammeThumbnail(url: show.image, uhd: show.uhdListed == true, hdr: show.hdrListed == true)
+                .overlay(alignment: .topLeading) { if let label = show.editorialLabel { CardBadge(text: label, background: .pink).padding(10) } }
             Text(show.title).cardTitle().lineLimit(2)
                 .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64, alignment: .topLeading)
             if let detail = show.cardDetail {

@@ -35,6 +35,17 @@ struct CatalogueShow: Codable, Identifiable, Hashable {
     var portraitImage: URL? = nil
     /// BBC's display genre for the programme (`labels.category`, e.g. "Crime Drama"), when the listing has one.
     var genreLabel: String? = nil
+    /// Home cards: a short status label from BBC's editorial subtitle ("ALL EPISODES", "NEW EPISODES", "NEW SERIES").
+    var editorialLabel: String? = nil
+    /// BBC's homepage `subtitle.editorial` is mostly a free-text tagline ("Naughty or iced?"); only the status
+    /// phrases are turned into a label, anything else gives nil. (`labels.editorial` exists but is always null.)
+    static func editorialLabel(from subtitle: String) -> String? {
+        let text = subtitle.trimmingCharacters(in: .whitespaces).lowercased()
+        if text.hasPrefix("all episodes") { return "ALL EPISODES" }
+        if text.hasPrefix("new series") { return "NEW SERIES" }
+        if text.hasPrefix("new episode") { return "NEW EPISODES" }
+        return nil
+    }
     /// Small line under the title on programme cards: "BBC One · 12 episodes", else the genre; nil when nothing is known.
     var cardDetail: String? {
         var parts = [String]()
