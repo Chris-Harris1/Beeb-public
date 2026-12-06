@@ -756,37 +756,86 @@ private struct CategoryTile: View {
         }
     }
 }
+/// BBC sub-genres that have their own category listing, checked against ibl.api.bbc.co.uk (Dec 2026). Others seen
+/// on programmes (soaps, politics, childrens-*) return 404 as listings, so they aren't offered.
+enum CategorySubGenres {
+    struct SubGenre: Identifiable, Hashable { let id: String; let title: String }
+    static func of(_ category: String?) -> [SubGenre] {
+        switch category {
+        case "drama-and-soaps":
+            [.init(id: "drama-crime", title: "Crime Drama"), .init(id: "drama-classic-and-period", title: "Classic & Period Drama"),
+             .init(id: "drama-sci-fi-and-fantasy", title: "Sci-Fi & Fantasy Drama")]
+        case "comedy":
+            [.init(id: "comedy-sitcoms", title: "Sitcoms"), .init(id: "comedy-stand-up", title: "Stand-Up Comedy"),
+             .init(id: "comedy-panel-shows", title: "Comedy Panel Shows")]
+        case "documentaries":
+            [.init(id: "documentaries-history", title: "History"), .init(id: "documentaries-science-and-nature", title: "Science & Nature"),
+             .init(id: "documentaries-arts", title: "Arts"), .init(id: "documentaries-life-stories", title: "Life Stories"),
+             .init(id: "documentaries-crime-and-justice", title: "Crime & Justice"), .init(id: "documentaries-music", title: "Music")]
+        default: []
+        }
+    }
+}
 struct ProgrammePage: View {
     let title: String
     let category: String?
     let letter: String?
     @ObservedObject var catalogue: CatalogueStore
     @ObservedObject var library: Library
-    @StateObject private var page = ContinuousCatalogueStore()
+    /// Category pages only: "A–Z" (BBC's default order) or "Recently added" (newest on iPlayer first).
+    @State private var sort = "A–Z"
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(title).font(.system(size: 48, weight: .bold))
-                    Spacer()
-                    if page.count > 0 {Text("\(page.count) programmes").font(.callout).foregroundStyle(.secondary)}
-                }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: CardMetrics.row), spacing: 28)], spacing: 30) {
-                    ForEach(Array(page.shows.enumerated()), id: \.element.id) { position, show in
-                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
-                            .task {if position >= page.shows.count-6 {await page.next(category:category,letter:letter)}}
+                Text(title).font(.system(size: 48, weight: .bold))
+                if category != nil {
+                    BeebNavigationSegments(title: "Sort by", options: ["A–Z", "Recently added"], selection: $sort)
+                        .frame(width: 620)
+                    let subGenres = CategorySubGenres.of(category)
+                    if !subGenres.isEmpty {
+                        ScrollView(.horizontal) {
+                            HStack(spacing: 18) {
+                                ForEach(subGenres) { sub in
+                                    NavigationLink { ProgrammePage(title: sub.title, category: sub.id, letter: nil, catalogue: catalogue, library: library) } label: {
+                                        Text(sub.title).font(.system(size: 24, weight: .semibold)).padding(.horizontal, 8)
+                                    }.buttonStyle(.bordered).buttonBorderShape(.capsule).rememberSidebarFocus()
+                                }
+                            }.padding(.vertical, 12).padding(.horizontal, 8)
+                        }.scrollClipDisabled().focusSection()
                     }
                 }
-                if page.loading {ProgressView()}
-                if let error = page.error {
-                    Text(error).font(.callout).foregroundStyle(.orange)
-                    Button("Retry") {Task {await page.next(category:category,letter:letter)}}
-                }
+                // A new list per sort order, so a sort change never mixes pages of the two orders.
+                ProgrammePageGrid(category: category, letter: letter, sort: category == nil ? nil : (sort == "Recently added" ? "recent" : "title"),
+                                  catalogue: catalogue, library: library).id(sort)
             }.padding(60)
         }.beebPageBackground()
-        .task {await page.next(category:category,letter:letter)}
         .onExitCommand { dismiss() }
+    }
+}
+private struct ProgrammePageGrid: View {
+    let category: String?
+    let letter: String?
+    let sort: String?
+    @ObservedObject var catalogue: CatalogueStore
+    @ObservedObject var library: Library
+    @StateObject private var page = ContinuousCatalogueStore()
+    var body: some View {
+        VStack(alignment: .leading, spacing: 28) {
+            if page.count > 0 { Text("\(page.count) programmes").font(.callout).foregroundStyle(.secondary) }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: CardMetrics.row), spacing: 28)], spacing: 30) {
+                ForEach(Array(page.shows.enumerated()), id: \.element.id) { position, show in
+                    NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
+                        .task {if position >= page.shows.count-6 {await page.next(category:category,letter:letter,sort:sort)}}
+                }
+            }
+            if page.loading {ProgressView()}
+            if let error = page.error {
+                Text(error).font(.callout).foregroundStyle(.orange)
+                Button("Retry") {Task {await page.next(category:category,letter:letter,sort:sort)}}
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+        .task {await page.next(category:category,letter:letter,sort:sort)}
     }
 }
 /// Give the image a finite proposal before scaledToFill; intrinsic artwork sizes
