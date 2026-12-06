@@ -26,6 +26,16 @@ import SwiftUI
         }
     }
 }
+extension Color {
+    /// The app's one background colour (dark purple). Every page and sheet sits on it, opaque, and artwork fades into it.
+    static let beebBackground = Color(red: 0.035, green: 0.015, blue: 0.055)
+}
+extension View {
+    /// Opaque app background for a full-screen page or sheet, so the system blur of the screen underneath never shows through.
+    func beebPageBackground() -> some View {
+        background(Color.beebBackground.ignoresSafeArea()).presentationBackground(Color.beebBackground)
+    }
+}
 // title always; synopsis only on the focused card (like the official app).
 struct ProgrammeCard: View {
     let programme: Programme
@@ -118,17 +128,25 @@ struct DetailView: View {
         let watched = history.progress(for: programme.id)?.completed == true
         ZStack(alignment: .bottomLeading) {
             // Artwork as a backdrop on the right, fading into the background so the text stays readable.
+            // The artwork itself is masked (no dark layer over it), then a scrim of the background colour keeps the text area near-solid.
+            Color.beebBackground.ignoresSafeArea()
             GeometryReader { geometry in
                 AsyncImage(url: backdropURL) { image in
                     image.resizable().aspectRatio(contentMode: .fill)
                 } placeholder: { Color.clear }
                 .frame(width: geometry.size.width * 0.62, height: geometry.size.height)
                 .clipped()
-                .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.45)],
+                .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .white, location: 0.55)],
                                      startPoint: .leading, endPoint: .trailing))
+                .mask(LinearGradient(stops: [.init(color: .white, location: 0), .init(color: .white, location: 0.6), .init(color: .clear, location: 1)],
+                                     startPoint: .top, endPoint: .bottom))
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }.ignoresSafeArea()
-            LinearGradient(colors: [.black.opacity(0.0), .black.opacity(0.55)], startPoint: .top, endPoint: .bottom).ignoresSafeArea()
+            LinearGradient(stops: [.init(color: .beebBackground, location: 0), .init(color: .beebBackground, location: 0.45),
+                                   .init(color: .beebBackground.opacity(0), location: 0.8)],
+                           startPoint: .leading, endPoint: .trailing).ignoresSafeArea()
+            LinearGradient(stops: [.init(color: .beebBackground.opacity(0), location: 0.35), .init(color: .beebBackground.opacity(0.85), location: 1)],
+                           startPoint: .top, endPoint: .bottom).ignoresSafeArea()
             VStack(alignment: .leading, spacing: 14) {
                 Text(programme.showTitle ?? programme.title).font(.system(size: 54, weight: .bold)).lineLimit(2)
                 if let subtitle = programme.episodeSubtitle, !subtitle.isEmpty {
@@ -188,7 +206,8 @@ struct DetailView: View {
             .frame(maxWidth: 1100, alignment: .leading)
             .padding(.horizontal, 80).padding(.vertical, 60)   // tvOS safe area
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)   // content fills the pop-up (glass background)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)   // content fills the pop-up
+        .beebPageBackground()
         .defaultFocus($playFocused, true)
         .onExitCommand { dismiss() }
         .task {

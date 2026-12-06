@@ -548,6 +548,7 @@ private struct GuideEntryDetail: View {
                 Button("Close") { dismiss() }
             }.buttonStyle(OutlinedActionButtonStyle())
         }.padding(70)
+        .beebPageBackground()
         .onExitCommand { dismiss() }
     }
     /// Let this sheet leave before the player cover is presented over the Live page.
