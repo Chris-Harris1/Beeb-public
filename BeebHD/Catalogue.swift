@@ -104,7 +104,8 @@ struct CatalogueAPI {
     init(fetch: @escaping (URL) async throws -> Data = { try await BBCService().fetch($0) }) { self.fetch = fetch }
     static func image(_ raw: Any?) -> URL? {
         guard let s = raw as? String else { return nil }
-        return URL(string: s.replacingOccurrences(of: "{recipe}", with: "640x360"))
+        // Cards are ~380-560 pt wide, i.e. 760-1120 px on a 4K (2x) screen: 960x540 stays sharp.
+        return URL(string: s.replacingOccurrences(of: "{recipe}", with: "960x540"))
     }
     static func programmeImage(_ raw: Any?) -> URL? {
         let images = raw as? [String: Any] ?? [:]
@@ -150,6 +151,7 @@ struct CatalogueAPI {
         p.durationText = (version["duration"] as? [String: Any])?["text"] as? String
         p.firstBroadcast = version["first_broadcast"] as? String
         p.firstBroadcastDateTime = version["first_broadcast_date_time"] as? String
+        p.availableUntil = Programme.parseDate((version["availability"] as? [String: Any])?["end"] as? String)
         p.showID = value["tleo_id"] as? String
         p.showTitle = title
         p.episodeSubtitle = subtitle.isEmpty ? nil : subtitle

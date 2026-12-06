@@ -2,6 +2,11 @@
 import SwiftUI
 
 @main struct BeebHDApp: App {
+    init() {
+        // Artwork comes through AsyncImage, which uses the shared URL cache; the default is tiny, so pictures
+        // reloaded (grey flicker) whenever a row scrolled back or a page reopened.
+        URLCache.shared = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 400 * 1024 * 1024)
+    }
     var body: some Scene {
         WindowGroup {
             #if DEBUG
@@ -38,6 +43,13 @@ struct ProgrammeCard: View {
                             .background(Color(red: 0.12, green: 0.55, blue: 0.27), in: Capsule()).padding(10)
                     }
                 }
+                .overlay(alignment: .topTrailing) {
+                    if programme.leavingSoon, progress?.completed != true {
+                        Text("LEAVING SOON").font(.system(size: 17, weight: .bold))
+                            .padding(.horizontal, 10).padding(.vertical, 5).foregroundStyle(.black)
+                            .background(Color.orange, in: Capsule()).padding(10)
+                    }
+                }
                 .overlay(alignment: .bottom) {
                     if let progress, !progress.completed, progress.fraction > 0.02 {
                         GeometryReader { geometry in
@@ -52,6 +64,10 @@ struct ProgrammeCard: View {
                 .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
             Text(programme.episodeSubtitle ?? programme.title).font(.system(size: 28, weight: .semibold)).lineLimit(1)
                 .foregroundStyle(focused ? Color.white : Color.white.opacity(0.75)).padding(.top, 8)
+            let meta = programme.metadataLine
+            if !meta.isEmpty {
+                Text(meta).font(.system(size: 20)).foregroundStyle(programme.leavingSoon ? Color.orange : Color.secondary).lineLimit(1)
+            }
             Text(programme.summary).font(.system(size: 22)).foregroundStyle(.secondary).lineLimit(2)
                 .frame(maxWidth: .infinity, minHeight: 56, maxHeight: 56, alignment: .topLeading)
                 .opacity(focused ? 1 : 0)
@@ -63,6 +79,8 @@ struct DetailView: View {
     let programme: Programme
     var show: CatalogueShow? = nil
     @ObservedObject var library: Library
+    /// Start playing as soon as the sheet opens (Play/Pause pressed on an episode card).
+    var playImmediately = false
     @StateObject private var playback = PlaybackModel()
     @EnvironmentObject private var history: WatchHistory
     @Environment(\.dismiss) private var dismiss
@@ -73,65 +91,103 @@ struct DetailView: View {
         let t = max(0, Int(seconds))
         return t >= 3600 ? String(format: "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60) : String(format: "%d:%02d", t / 60, t % 60)
     }
+    /// Same artwork at backdrop size (BBC image URLs carry the size in the path).
+    private var backdropURL: URL? {
+        guard let url = details.image ?? programme.image else { return nil }
+        let text = url.absoluteString
+        for small in ["/640x360/", "/960x540/"] where text.contains(small) {
+            return URL(string: text.replacingOccurrences(of: small, with: "/1920x1080/")) ?? url
+        }
+        return url
+    }
+    /// channel · first broadcast · duration · days left
+    private var metadata: [(String, Bool)] {
+        var parts = [(String, Bool)]()
+        if let channel = show?.channel, !channel.isEmpty { parts.append((channel, false)) }
+        if let aired = Programme.parseDate(details.firstBroadcastDateTime ?? programme.firstBroadcastDateTime) {
+            parts.append(("First shown " + aired.formatted(date: .abbreviated, time: .omitted), false))
+        }
+        if let duration = details.durationText ?? programme.durationText, !duration.isEmpty { parts.append((duration, false)) }
+        let timed = details.availableUntil != nil ? details : programme
+        if timed.leavingSoon { parts.append((timed.daysLeftText.map { "LEAVING SOON · " + $0 } ?? "LEAVING SOON", true)) }
+        else if let left = timed.daysLeftText { parts.append((left, false)) }
+        return parts
+    }
     var body: some View {
         let resume = history.resumePosition(for: programme.id)
-        HStack(alignment: .top, spacing: 64) {
-            VStack(alignment: .leading, spacing: 16) {
-                Text(programme.showTitle ?? programme.title).font(.system(size: 50, weight: .bold)).lineLimit(2)
+        let watched = history.progress(for: programme.id)?.completed == true
+        ZStack(alignment: .bottomLeading) {
+            // Artwork as a backdrop on the right, fading into the background so the text stays readable.
+            GeometryReader { geometry in
+                AsyncImage(url: backdropURL) { image in
+                    image.resizable().aspectRatio(contentMode: .fill)
+                } placeholder: { Color.clear }
+                .frame(width: geometry.size.width * 0.62, height: geometry.size.height)
+                .clipped()
+                .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.45)],
+                                     startPoint: .leading, endPoint: .trailing))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }.ignoresSafeArea()
+            LinearGradient(colors: [.black.opacity(0.0), .black.opacity(0.55)], startPoint: .top, endPoint: .bottom).ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 14) {
+                Text(programme.showTitle ?? programme.title).font(.system(size: 54, weight: .bold)).lineLimit(2)
                 if let subtitle = programme.episodeSubtitle, !subtitle.isEmpty {
-                    Text(subtitle).font(.system(size: 32, weight: .medium)).foregroundStyle(.secondary)
+                    Text(subtitle).font(.system(size: 30, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
                 }
-                HStack(spacing: 16) {
+                HStack(spacing: 14) {
                     if details.uhdListed == true { UHDListedBadge(hdr: details.hdrListed == true) }
-                    if let duration = details.durationText, !duration.isEmpty {
-                        Label(duration, systemImage: "clock").font(.callout).foregroundStyle(.secondary)
+                    ForEach(Array(metadata.enumerated()), id: \.offset) { index, part in
+                        if index > 0 { Text("·").foregroundStyle(.secondary) }
+                        Text(part.0).foregroundStyle(part.1 ? Color.orange : Color.secondary)
+                            .fontWeight(part.1 ? .bold : .regular)
                     }
-                }
+                }.font(.system(size: 24)).lineLimit(1)
                 // medium synopsis, inline More/Less for the long one fetched on open.
                 let shortText = programme.summary
                 let longText = details.summary.count > shortText.count ? details.summary : shortText
-                Text(expanded ? longText : shortText).font(.system(size: 28)).foregroundStyle(.white.opacity(0.85))
-                    .lineLimit(expanded ? 16 : 4).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                Text(expanded ? longText : shortText).font(.system(size: 26)).foregroundStyle(.white.opacity(0.88))
+                    .lineLimit(expanded ? 14 : 4).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 1000, alignment: .leading)
                     .animation(.easeOut(duration: 0.2), value: expanded)
                 if longText.count > shortText.count + 30 {
                     Button(expanded ? "Less" : "More") { expanded.toggle() }.buttonStyle(TextLinkButtonStyle())
                 }
                 if details.uhdListed == true && !UHDIdentityVault.isConfigured {
                     Text("Choose Enable BBC UHD in Settings to set up 4K playback. Until then, this episode will play in HD.")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.system(size: 22)).foregroundStyle(.secondary)
                 }
                 if let guidance = programme.guidance, !guidance.isEmpty {
-                    Label(guidance, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(.orange)
+                    Label(guidance, systemImage: "exclamationmark.triangle.fill").font(.system(size: 22)).foregroundStyle(.orange)
                 }
-                if let error = playback.error { Text(error).foregroundStyle(.orange).font(.callout) }
-                else if playback.loading {
-                    Text(playback.status).font(.callout).foregroundStyle(.secondary)
-                }
-                HStack(spacing: 24) {
+                if let error = playback.error { Text(error).foregroundStyle(.orange).font(.system(size: 22)) }
+                else if playback.loading { Text(playback.status).font(.system(size: 22)).foregroundStyle(.secondary) }
+                HStack(spacing: 20) {
                     Button {
                         playback.start(programme, history: history, show: show) { state.playing = true }
                     } label: {
-                        HStack(spacing: 16) {
+                        HStack(spacing: 12) {
                             if playback.loading { ProgressView() } else { Image(systemName: "play.fill") }
                             Text(playback.loading ? "Finding stream…" : resume > 0 ? "Resume \(clock(resume))" : "Play")
                         }
                     }.buttonStyle(PrimaryPlayButtonStyle()).focused($playFocused).disabled(playback.loading)
                         .accessibilityLabel(playback.loading ? "Finding the best stream" : "Play at the best available quality")
                     if !playback.loading, resume > 0 {
-                        Button("Start over") { playback.start(programme, history: history, show: show, restart: true) { state.playing = true } }
+                        Button { playback.start(programme, history: history, show: show, restart: true) { state.playing = true } } label: {
+                            Label("Start over", systemImage: "arrow.counterclockwise")
+                        }
                     }
                     if !playback.loading {
-                        let watched = history.progress(for: programme.id)?.completed == true
-                        Button(watched ? "Mark unwatched" : "Mark watched") { history.setWatched(programme.id, !watched) }
+                        Button { history.setWatched(programme.id, !watched) } label: {
+                            Label(watched ? "Watched" : "Mark watched", systemImage: watched ? "checkmark.circle.fill" : "checkmark.circle")
+                        }.accessibilityLabel(watched ? "Watched. Select to mark unwatched" : "Mark watched")
                     }
                     if playback.loading { Button("Cancel") { playback.stop() } }
                     if let show { ProgrammeBookmarkButton(show: show, library: library) }
-                    Button("Close") { dismiss() }
-                }.buttonStyle(OutlinedActionButtonStyle()).padding(.top, 12)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            ProgrammeThumbnail(url: details.image ?? programme.image, uhd: false)
-                .frame(width: 540).shadow(color: .black.opacity(0.5), radius: 30, y: 14)
-        }.padding(70)
+                }.buttonStyle(OutlinedActionButtonStyle()).padding(.top, 10)
+            }
+            .frame(maxWidth: 1100, alignment: .leading)
+            .padding(.horizontal, 80).padding(.vertical, 60)   // tvOS safe area
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)   // content fills the pop-up (glass background)
         .defaultFocus($playFocused, true)
         .onExitCommand { dismiss() }
@@ -139,6 +195,9 @@ struct DetailView: View {
             #if DEBUG
             if ProcessInfo.processInfo.environment["BEEB_UI_PREVIEW"] == "detail" { return }
             #endif
+            if playImmediately, !playback.loading, !state.playing {
+                playback.start(programme, history: history, show: show) { state.playing = true }
+            }
             state.fresh = try? await PlaybackExtrasAPI().programme(programme.id)
         }
         .fullScreenCover(isPresented: $state.playing, onDismiss: { playback.stop() }) { PlaybackScreen(model: playback) }
@@ -174,9 +233,11 @@ private struct OutlinedActionSurface<Content: View>: View {
     @Environment(\.isFocused) private var focused
     @Environment(\.isEnabled) private var enabled
     var body: some View {
-        content.font(.system(size: 34, weight: .medium)).foregroundStyle(focused ? Color.black : Color.white)
-            .padding(.horizontal, square ? 0 : 32).frame(width: square ? 84 : nil, height: 84)
-            .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(focused ? Color.white : Color.white.opacity(0.1)))
+        // tvOS-sized labels: one line, same height as the Play button, so a row of actions lines up.
+        content.font(.system(size: 26, weight: .semibold)).foregroundStyle(focused ? Color.black : Color.white)
+            .lineLimit(1).minimumScaleFactor(0.85)
+            .padding(.horizontal, square ? 0 : 30).frame(width: square ? 66 : nil, height: 66)
+            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(focused ? Color.white : Color.white.opacity(0.1)))
             .scaleEffect(pressed ? 0.97 : focused ? 1.06 : 1)
             .shadow(color: .black.opacity(focused ? 0.45 : 0), radius: 16, y: 8)
             .opacity(enabled ? 1 : 0.4)
@@ -195,10 +256,10 @@ private struct PrimaryPlaySurface<Content: View>: View {
     let pressed: Bool
     @Environment(\.isFocused) private var focused
     var body: some View {
-        content.font(.system(size: 36, weight: .semibold)).foregroundStyle(.white)
+        content.font(.system(size: 28, weight: .semibold)).foregroundStyle(.white)
             .lineLimit(1).fixedSize()   // never truncate "Resume 1:02:03"
-            .padding(.horizontal, 48).frame(minWidth: 260, minHeight: 84)
-            .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color.pink.opacity(focused ? 1 : 0.5)))
+            .padding(.horizontal, 32).frame(minWidth: 220, minHeight: 66)
+            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color.pink.opacity(focused ? 1 : 0.5)))
             .scaleEffect(pressed ? 0.97 : focused ? 1.08 : 1)
             .shadow(color: .pink.opacity(focused ? 0.55 : 0), radius: 22, y: 6)
             .animation(.easeOut(duration: 0.15), value: focused)
@@ -206,13 +267,22 @@ private struct PrimaryPlaySurface<Content: View>: View {
     }
 }
 
+extension View {
+    /// Long-press (hold Select) menu shared by programme cards: save or remove the programme.
+    func programmeMenu(_ show: CatalogueShow, library: Library) -> some View {
+        contextMenu {
+            Button(library.contains(show) ? "Remove from Saved" : "Save programme",
+                   systemImage: library.contains(show) ? "bookmark.slash" : "bookmark") { library.toggle(show) }
+        }
+    }
+}
 struct ProgrammeBookmarkButton: View {
     let show: CatalogueShow
     @ObservedObject var library: Library
     var body: some View {
         Button { library.toggle(show) } label: {
             Image(systemName: library.contains(show) ? "bookmark.fill" : "bookmark")
-                .font(.system(size: 32, weight: .medium))
+                .font(.system(size: 26, weight: .semibold))
         }.buttonStyle(OutlinedActionButtonStyle(square: true))
             .accessibilityLabel(library.contains(show) ? "Remove saved programme" : "Save programme")
     }

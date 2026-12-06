@@ -13,6 +13,28 @@ import CoreMedia
     let resumePosition: Double
 }
 
+/// Start-up timings of the latest playback, shown on the Stats overlay ("Start-up" line). Diagnostic only.
+@MainActor enum PlaybackStartup {
+    private static var began = Date.distantPast
+    private(set) static var marks: [(name: String, at: Double)] = []
+    static func reset() { began = Date(); marks = [] }
+    /// Record a phase as finished now (seconds since the start request); each phase is recorded once.
+    static func mark(_ name: String) {
+        guard !marks.contains(where: { $0.name == name }) else { return }
+        marks.append((name, Date().timeIntervalSince(began)))
+    }
+    static var lines: [String] {
+        guard !marks.isEmpty else { return [] }
+        var previous = 0.0
+        let phases = marks.map { mark -> String in
+            defer { previous = mark.at }
+            return String(format: "%@ %.1f", mark.name, mark.at - previous)
+        }
+        let total = marks.first { $0.name == "play" }.map { String(format: "%.1f s", $0.at) } ?? "…"
+        return ["Start-up \(total): " + phases.prefix(3).joined(separator: " "),
+                "         " + phases.dropFirst(3).joined(separator: " ")]
+    }
+}
 @MainActor final class PlaybackModel: ObservableObject {
     @Published var loading = false
     @Published var status = "Ready to play."
@@ -31,6 +53,15 @@ import CoreMedia
     private var additionalOperation: Task<Void,Never>?
     private var liveUHD: LiveUHDPlaybackAccess?
     @Published var activeSkip: SkipMarker?
+    /// The next episode, offered in the last 30 seconds and after the end ("Up Next").
+    @Published private(set) var upNext: CatalogueEpisode?
+    /// Seconds left before the next episode starts by itself (nil: no countdown running).
+    @Published private(set) var upNextCountdown: Int?
+    private var upNextTask: Task<Void, Never>?
+    /// Subtitle cues fetched while the stream is being resolved (nil result: fetch failed; fetch again later).
+    private var cuePrefetch: (version: String, task: Task<[SubtitleCue]?, Never>)?
+    /// Settings > Autoplay next episode (default on).
+    static var autoplayNext: Bool { UserDefaults.standard.object(forKey: "autoplayNextEpisode") as? Bool ?? true }
     private var skipMarkers = [SkipMarker]()
     private var extrasTasks = [Task<Void, Never>]()
     private var liveSubtitles: LiveSubtitlePlaybackAccess?
@@ -64,7 +95,10 @@ import CoreMedia
         begin(programme: programme, tracking: context, title: programme.showTitle ?? programme.title, subtitle: programme.episodeSubtitle ?? "", minimumHeight: quality == .uhd ? 2160 : (quality == .hd && require1080 ? 1080 : 0), ready: ready) {
             if let sourceResolver = self.sourceResolver { return try await sourceResolver(programme, quality) }
             if quality == .automatic {
-                let canTryUHD = UHDIdentityVault.isConfigured || programme.uhdListed == true
+                // Settings > Prefer HD (faster start), on by default: only try 4K for programmes BBC lists in 4K,
+                // rather than trying it first for every programme when BBC UHD is set up.
+                let preferHD = UserDefaults.standard.object(forKey: "preferHDFasterStart") as? Bool ?? true
+                let canTryUHD = preferHD ? programme.uhdListed == true : (UHDIdentityVault.isConfigured || programme.uhdListed == true)
                 return try await PlaybackPolicy.bestSource(uhd: canTryUHD ? {
                     if UHDIdentityVault.isConfigured { return try await self.uhdAccess.source(for: programme) }
                     return try await UHDService().source(for: programme)
@@ -226,6 +260,11 @@ import CoreMedia
     }
     private func begin(programme: Programme? = nil, tracking context: PlaybackTracking? = nil, title: String, subtitle: String, minimumHeight: Int, isLive: Bool = false, ready: @escaping () -> Void, resolve: @escaping () async throws -> PlaybackSource) {
         stop(); PlaybackActivity.active = true
+        PlaybackStartup.reset()
+        if let version = programme?.version, !version.isEmpty {   // subtitles load in parallel with the stream lookup
+            let api = extrasAPI
+            cuePrefetch = (version, Task { try? await api.subtitles(versionID: version) })
+        }
         self.isLive = isLive
         displayTitle = title; displaySubtitle = subtitle
         infoProgramme = programme; infoArtwork = nil
@@ -241,16 +280,27 @@ import CoreMedia
             do {
                 let source = try await resolve(); try Task.checkCancellation()
                 guard id == generation else { return }
+                PlaybackStartup.mark("resolve")
                 #if os(tvOS)
                 status = "Matching your TV's frame rate…"
                 await DisplayMatcher.shared.prepare(for: source)
                 try Task.checkCancellation()
                 guard id == generation else { return }
+                PlaybackStartup.mark("display")
                 #endif
                 let playbackURL = await nativeSubtitleURL(for: source)
                 try Task.checkCancellation()
                 guard id == generation else { return }
+                PlaybackStartup.mark("subs")
                 let item = AVPlayerItem(url: playbackURL)
+                Task { [weak self] in   // timings only: when the item is ready and when playback actually starts
+                    for _ in 0..<1200 {
+                        guard let self, self.generation == id else { return }
+                        if item.status == .readyToPlay { PlaybackStartup.mark("ready") }
+                        if item.status == .readyToPlay, self.player.timeControlStatus == .playing { PlaybackStartup.mark("play"); return }
+                        do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+                    }
+                }
                 applyInfo(to: item)
                 failedToEndObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] notification in
                     let failure = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
@@ -285,7 +335,10 @@ import CoreMedia
                     }
                     let duration = item.duration.seconds
                     let position = duration.isFinite && duration > 0 ? min(context.resumePosition, max(0, duration - 2)) : context.resumePosition
-                    let sought = await player.seek(to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                    // Up to 2 s early is fine for a resume and lets AVPlayer start at a nearby segment/keyframe
+                    // instead of decoding forward to the exact frame.
+                    let sought = await player.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                                                   toleranceBefore: CMTime(seconds: 2, preferredTimescale: 600), toleranceAfter: .zero)
                     try Task.checkCancellation()
                     guard generation == id else { return }
                     guard sought else { throw BBCError.message("Unable to seek to the saved position. Close and retry.") }
@@ -295,6 +348,7 @@ import CoreMedia
                     Task { @MainActor [weak self] in
                         guard let self, self.generation == id else { return }
                         self.checkpoint(ended: true)
+                        self.episodeEnded()
                     }
                 }
                 status = "Starting playback…"
@@ -335,7 +389,10 @@ import CoreMedia
         }
         guard let version = source.versionID else { return source.url }
         do {
-            let cues = try await extrasAPI.subtitles(versionID: version)
+            var prefetched: [SubtitleCue]?
+            if let cuePrefetch, cuePrefetch.version == version { prefetched = await cuePrefetch.task.value }
+            let cues: [SubtitleCue]
+            if let prefetched { cues = prefetched } else { cues = try await extrasAPI.subtitles(versionID: version) }
             guard !cues.isEmpty else { return source.url }
             let raw = try await BBCService().fetch(source.url)
             let master = String(decoding: raw, as: UTF8.self)
@@ -353,9 +410,15 @@ import CoreMedia
             var origin: UInt64 = 0
             if !media.contains("#EXT-X-MAP:") {
                 guard let segment = media.components(separatedBy: .newlines).first(where: { !$0.isEmpty && !$0.hasPrefix("#") }),
-                      let url = HLSSubtitles.resolve(segment, base: mediaBase),
-                      let pts = HLSSubtitles.firstVideoPTS(try await BBCService().fetch(url)) else { return source.url }
-                origin = pts
+                      let url = HLSSubtitles.resolve(segment, base: mediaBase) else { return source.url }
+                // The first PES timestamp is in the first few packets: fetch only the first 128 KB of the
+                // segment, and the whole segment only if that didn't contain one.
+                let head = try? await BBCService().fetchPrefix(url, bytes: 131_072)
+                if let head, let pts = HLSSubtitles.firstVideoPTS(head) { origin = pts }
+                else {
+                    guard let pts = HLSSubtitles.firstVideoPTS(try await BBCService().fetch(url)) else { return source.url }
+                    origin = pts
+                }
             }
             let assets = try HLSSubtitles.assets(cues: cues, duration: HLSSubtitles.duration(media), master: master, base: source.url, mpegTimestamp: origin)
             try Task.checkCancellation()
@@ -366,6 +429,38 @@ import CoreMedia
     func updateTimedControls(at time: Double) {
         let marker = skipMarkers.first { $0.contains(time) }
         if activeSkip != marker { activeSkip = marker }
+        // Up Next: the following episode is offered in the last 30 seconds of an on-demand episode.
+        var offer: CatalogueEpisode?
+        if !isLive, let next = tracking?.next, let duration = player.currentItem?.duration.seconds,
+           duration.isFinite, duration > 120, time.isFinite, time >= duration - 30 { offer = next }
+        if upNextCountdown == nil, upNext?.id != offer?.id { upNext = offer }
+    }
+    /// The episode finished: count down 10 seconds, then play the next one (unless autoplay is off).
+    private func episodeEnded() {
+        guard !isLive, let next = tracking?.next else { return }
+        upNext = next
+        guard Self.autoplayNext else { return }
+        upNextTask?.cancel()
+        upNextCountdown = 10
+        upNextTask = Task { [weak self] in
+            for left in stride(from: 9, through: 0, by: -1) {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                guard let model = self, !Task.isCancelled, model.upNextCountdown != nil else { return }
+                model.upNextCountdown = left
+            }
+            guard let model = self, !Task.isCancelled, model.upNextCountdown == 0 else { return }
+            model.playNext()
+        }
+    }
+    /// Stop the countdown but keep the Next episode button.
+    func cancelUpNext() {
+        upNextTask?.cancel(); upNextTask = nil; upNextCountdown = nil
+    }
+    func playNext() {
+        guard let tracking, let next = upNext ?? tracking.next else { return }
+        let history = tracking.history, show = tracking.show
+        cancelUpNext(); upNext = nil
+        start(next.programme, history: history, show: show) {}
     }
     func skip(_ marker: SkipMarker) {
         guard marker == activeSkip, marker.contains(player.currentTime().seconds) else { return }
@@ -387,6 +482,8 @@ import CoreMedia
         extrasTasks.forEach { $0.cancel() }; extrasTasks = []
         if let clockObserver { player.removeTimeObserver(clockObserver) }; clockObserver = nil
         skipMarkers = []; activeSkip = nil
+        upNextTask?.cancel(); upNextTask = nil; upNextCountdown = nil; upNext = nil
+        cuePrefetch?.task.cancel(); cuePrefetch = nil
         if let endedObserver { NotificationCenter.default.removeObserver(endedObserver) }; endedObserver = nil
         if let failedToEndObserver { NotificationCenter.default.removeObserver(failedToEndObserver) }; failedToEndObserver = nil
         generation = UUID(); operation?.cancel(); monitor?.cancel(); operation = nil; monitor = nil
@@ -448,11 +545,24 @@ struct NativePlayer: UIViewControllerRepresentable {
         context.coordinator.badge.configure(quality: model.qualityBadge, title: model.displayTitle, subtitle: subtitle, isLive: model.isLive)
         context.coordinator.close = closeScreen
         container.exitPlayer = closeScreen
-        if context.coordinator.marker != model.activeSkip {
+        // Skip intro/recap takes priority; otherwise Up Next (with the autoplay countdown and a Cancel).
+        let actionsKey = model.activeSkip.map { "skip:\($0.title):\($0.start)" }
+            ?? model.upNext.map { "next:\($0.id):\(model.upNextCountdown.map(String.init) ?? "-")" } ?? ""
+        if context.coordinator.actionsKey != actionsKey {
+            context.coordinator.actionsKey = actionsKey
             context.coordinator.marker = model.activeSkip
-            controller.contextualActions = model.activeSkip.map { marker in
-                [UIAction(title: marker.title) { [weak model] _ in Task { @MainActor in model?.skip(marker) } }]
-            } ?? []
+            if let marker = model.activeSkip {
+                controller.contextualActions = [UIAction(title: marker.title) { [weak model] _ in Task { @MainActor in model?.skip(marker) } }]
+            } else if model.upNext != nil {
+                let title = model.upNextCountdown.map { "Next episode in \($0)" } ?? "Next episode"
+                var actions = [UIAction(title: title, image: UIImage(systemName: "forward.end.fill")) { [weak model] _ in Task { @MainActor in model?.playNext() } }]
+                if model.upNextCountdown != nil {
+                    actions.append(UIAction(title: "Cancel") { [weak model] _ in Task { @MainActor in model?.cancelUpNext() } })
+                }
+                controller.contextualActions = actions
+            } else {
+                controller.contextualActions = []
+            }
         }
     }
     @MainActor final class Coordinator: NSObject, @preconcurrency AVPlayerViewControllerDelegate {
@@ -466,6 +576,7 @@ struct NativePlayer: UIViewControllerRepresentable {
             coordinator.addCoordinatedAnimations({ self.badge.alpha = showTitle ? 1 : 0 }, completion: nil)
         }
         var marker: SkipMarker?
+        var actionsKey = ""
         var close: (() -> Void)?
         func playerViewControllerShouldDismiss(_ playerViewController: AVPlayerViewController) -> Bool {
             // AVKit consumes Back to close Info/controls first. It asks for dismissal
@@ -480,6 +591,9 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
     let playerController = AVPlayerViewController()
     let infoController = ProgrammeInfoViewController()
     private var backExitArmed = false
+    /// When the Info card was last closed: the same Menu press (and an immediate repeat) must not also exit.
+    private var infoHiddenAt = Date.distantPast
+    private var justClosedInfo: Bool { Date().timeIntervalSince(infoHiddenAt) < 0.6 }
     private var backGesture: PlayerBackGesture?
     var exitPlayer: (() -> Void)?
     private let badge: PlayerQualityOverlay
@@ -629,7 +743,7 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
         setNeedsFocusUpdate(); updateFocusIfNeeded()
     }
     private func hideInfo() {
-        infoVisible = false; backExitArmed = true
+        infoVisible = false; backExitArmed = true; infoHiddenAt = Date()
         infoController.view.isHidden = true
         badge.alpha = controlsVisible ? 1 : 0; badge.setControlsVisible(controlsVisible)
         setNeedsFocusUpdate(); updateFocusIfNeeded()
@@ -648,7 +762,7 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
             backExitArmed = true
             return false // Native Back dismisses the stream menu/error first.
         }
-        if gestureRecognizer === backGesture, infoVisible { return true }
+        if gestureRecognizer === backGesture, infoVisible || justClosedInfo { return true }   // keep the press away from AVKit
         if gestureRecognizer === backGesture, !backExitArmed, controlsVisible {
             // Leave the first press to AVKit. Do not tear down/recreate its
             // controls while it is closing Info; that can reopen the panel.
@@ -662,8 +776,11 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
         guard gesture.state == .began else { return }
         if infoVisible {
             backTrace("Back: hide Info")
+            // Let the recogniser run to .ended so this press stays consumed. Toggling isEnabled here cancelled it
+            // mid-press, UIKit then delivered the same Menu press onward and the full-screen player closed.
             hideInfo()
-            gesture.isEnabled = false; gesture.isEnabled = true
+        } else if justClosedInfo {
+            backTrace("Back: ignored right after closing Info")
         } else {
             backTrace("Back: exit")
             exitPlayer?()
@@ -1181,7 +1298,7 @@ struct ReviewPlaybackView: View {
             String(format: "Buffer   %.0f s ahead", ahead),
             "Frames   \(event.map { String($0.numberOfDroppedVideoFrames) } ?? "-") dropped  \(event.map { String($0.numberOfStalls) } ?? "-") stalls",
             "Audio    \(audioFormat)",
-        ]
+        ] + PlaybackStartup.lines
         label.text = "\n" + lines.map { "  " + $0 + "  " }.joined(separator: "\n") + "\n"
     }
 

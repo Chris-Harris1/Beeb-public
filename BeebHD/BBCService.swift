@@ -17,6 +17,41 @@ struct Programme: Identifiable, Codable, Hashable {
     var durationText: String? = nil
     var firstBroadcast: String? = nil
     var firstBroadcastDateTime: String? = nil
+    /// End of the chosen version's availability window (iBL versions[].availability.end).
+    var availableUntil: Date? = nil
+}
+extension Programme {
+    private static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
+    }()
+    private static let isoPlain = ISO8601DateFormatter()
+    private static let dayMonth: DateFormatter = {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_GB"); f.setLocalizedDateFormatFromTemplate("EEE d MMM"); return f
+    }()
+    static func parseDate(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        return isoFractional.date(from: raw) ?? isoPlain.date(from: raw)
+    }
+    /// Whole days until the programme leaves iPlayer (nil when unknown or more than a year away).
+    var daysLeft: Int? {
+        guard let end = availableUntil else { return nil }
+        let days = Int((end.timeIntervalSinceNow / 86400).rounded(.down))
+        return days >= 0 && days < 365 ? days : nil
+    }
+    var leavingSoon: Bool { (daysLeft ?? 99) <= 7 }
+    var daysLeftText: String? {
+        guard let days = daysLeft else { return nil }
+        return days == 0 ? "Last day" : days == 1 ? "1 day left" : days <= 30 ? "\(days) days left" : nil
+    }
+    /// "58 min · Sat 30 Nov · 12 days left" from data the catalogue already provides.
+    var metadataLine: String {
+        var parts = [String]()
+        if let duration = durationText, !duration.isEmpty { parts.append(duration) }
+        if let aired = Self.parseDate(firstBroadcastDateTime) { parts.append(Self.dayMonth.string(from: aired)) }
+        else if let aired = firstBroadcast, !aired.isEmpty { parts.append(aired) }
+        if let left = daysLeftText { parts.append(left) }
+        return parts.joined(separator: " · ")
+    }
 }
 struct PlaybackSource {
     let url: URL
@@ -66,6 +101,18 @@ struct BBCService {
         guard let http = response as? HTTPURLResponse else { throw BBCError.message("No response from BBC.") }
         guard (200..<300).contains(http.statusCode) else {
             throw BBCError.message("The service returned HTTP \(http.statusCode). The programme may be unavailable or access may be restricted.")
+        }
+        return data
+    }
+    /// The first `bytes` bytes of a resource (HTTP Range); servers that ignore Range return the whole body.
+    func fetchPrefix(_ url: URL, bytes: Int) async throws -> Data {
+        try Task.checkCancellation()
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        req.setValue("bytes=0-\(bytes - 1)", forHTTPHeaderField: "Range")
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw BBCError.message("The service did not return the start of the segment.")
         }
         return data
     }
@@ -182,10 +229,17 @@ struct BBCService {
                         throw BBCError.message("BBC playback service: \(error).")
                     }
                     var fallback: URL?, fallbackVariant: Variant?
-                    for master in selector.urls {
+                    // Request every master playlist at once, but still use them in the selector's preference
+                    // order; whatever is still loading is cancelled once a stream is chosen (or this set fails).
+                    let service = self
+                    let pending = selector.urls.map { url in Task { try await service.fetch(url) } }
+                    defer { pending.forEach { $0.cancel() } }
+                    for (index, master) in selector.urls.enumerated() {
                         try Task.checkCancellation()
                         do {
-                            let text = String(decoding: try await fetch(master), as: UTF8.self)
+                            let request = pending[index]
+                            let body = try await withTaskCancellationHandler { try await request.value } onCancel: { request.cancel() }
+                            let text = String(decoding: body, as: UTF8.self)
                             guard text.hasPrefix("#EXTM3U") else { continue }
                             let variants = Self.variants(text, base: master)
                             for variant in variants where variant.height >= 1080 && variant.height < 2160 {

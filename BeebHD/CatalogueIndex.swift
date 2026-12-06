@@ -134,7 +134,8 @@ struct PreparedCatalogueSearch {
     private struct Entry {
         let show: CatalogueShow
         let title: String
-        let text: String
+        let titleWords: [Substring]
+        let words: [Substring]   // title + synopsis words
     }
     private let entries: [Entry]
     static func normalize(_ value: String) -> String {
@@ -147,16 +148,27 @@ struct PreparedCatalogueSearch {
             var show = show
             if let uhd = known[show.id] { show.uhdListed = true; show.uhdEpisodeCount = uhd.uhdEpisodeCount }
             let title = Self.normalize(show.title)
-            return Entry(show: show, title: title, text: title + " " + Self.normalize(show.summary))
+            let titleWords = Self.words(title)
+            return Entry(show: show, title: title, titleWords: titleWords, words: titleWords + Self.words(Self.normalize(show.summary)))
         }
     }
+    /// Words split on anything that isn't a letter or digit ("Doctor Who: The Star Beast" -> doctor, who, the, star, beast).
+    static func words(_ text: String) -> [Substring] {
+        text.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+    }
+    /// Every query word must start a word of the title or synopsis ("the" no longer matches "other", "he" no longer
+    /// matches "the"). Ranking: exact title, title starts with the query, every word in the title, then synopsis.
     func search(_ query: String) -> [CatalogueShow] {
         let needle = Self.normalize(query)
         guard !needle.isEmpty else { return [] }
-        let tokens = needle.split(separator: " ")
+        let tokens = Self.words(needle)
+        guard !tokens.isEmpty else { return [] }
+        func starts(_ words: [Substring], _ token: Substring) -> Bool { words.contains { $0.hasPrefix(token) } }
         var ranked = [[CatalogueShow]](repeating: [], count: 4)
-        for entry in entries where tokens.allSatisfy({ entry.text.contains($0) }) {
-            let rank = entry.title == needle ? 0 : entry.title.hasPrefix(needle) ? 1 : entry.title.contains(needle) ? 2 : 3
+        for entry in entries where tokens.allSatisfy({ starts(entry.words, $0) }) {
+            let rank = entry.title == needle ? 0
+                : entry.title.hasPrefix(needle) ? 1
+                : tokens.allSatisfy({ starts(entry.titleWords, $0) }) ? 2 : 3
             ranked[rank].append(entry.show)
         }
         return ranked.flatMap { $0 }
