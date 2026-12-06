@@ -866,6 +866,22 @@ struct CatalogueShowView: View {
         return ("Start watching", first.programme, first.subtitle)
     }
     var current: CatalogueShow { state.show ?? show }
+    /// "BBC One · 3 series · 24 episodes · Drama, Crime"
+    private var headerMetadata: String {
+        var parts: [String] = []
+        if !current.channel.isEmpty { parts.append(current.channel) }
+        let seriesCount = orderedSeries.count, episodeCount = current.episodes.count
+        if seriesCount > 1 { parts.append("\(seriesCount) series") }
+        if episodeCount > 1 { parts.append("\(episodeCount) episodes") }
+        let categories = current.categories.prefix(2).joined(separator: ", ")
+        if !categories.isEmpty { parts.append(categories) }
+        return parts.joined(separator: " · ")
+    }
+    private var headerImage: URL? {
+        guard let url = current.image else { return nil }
+        let text = url.absoluteString.replacingOccurrences(of: "/640x360/", with: "/1920x1080/").replacingOccurrences(of: "/960x540/", with: "/1920x1080/")
+        return URL(string: text) ?? url
+    }
     /// Two full rows of the four-column grid; smaller pages keep opening a long-running show quick.
     static let episodesPerPage = 8
     var orderedSeries: [CatalogueSeries] { state.series(of: current) }
@@ -884,23 +900,30 @@ struct CatalogueShowView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
-                HStack {
-                    Text(current.title).font(.largeTitle).bold(); Spacer()
-                    ProgrammeBookmarkButton(show: current, library: library)
-                        .background(BookmarkFocusAnchor(destination: bookmarkFocus))
-                }.focusSection()
-                Text(current.summary).font(.system(size: 28)).foregroundStyle(.secondary).lineLimit(5)
-                if let target = watchTarget {   // Start watching / Resume
-                    HStack(spacing: 28) {
-                        Button { state.selection = target.programme } label: {
-                            HStack(spacing: 14) { Image(systemName: "play.fill"); Text(target.label) }
-                        }.buttonStyle(PrimaryPlayButtonStyle()).focused($playButtonFocused)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(target.label == "Resume" ? "Continue" : target.label).font(.system(size: 22)).foregroundStyle(.secondary)
-                            Text(target.subtitle).font(.system(size: 30, weight: .semibold)).lineLimit(1)
-                        }
-                    }.padding(.vertical, 8).focusSection()
-                }
+                VStack(alignment: .leading, spacing: 24) {   // header over the programme artwork
+                    HStack {
+                        Text(current.title).font(.system(size: 60, weight: .bold)).lineLimit(2); Spacer()
+                        ProgrammeBookmarkButton(show: current, library: library)
+                            .background(BookmarkFocusAnchor(destination: bookmarkFocus))
+                    }.focusSection()
+                    if !headerMetadata.isEmpty {
+                        Text(headerMetadata).font(.system(size: 26, weight: .medium)).foregroundStyle(.white.opacity(0.8)).lineLimit(1)
+                    }
+                    Text(current.summary).font(.system(size: 28)).foregroundStyle(.white.opacity(0.85)).lineLimit(4)
+                        .frame(maxWidth: 1100, alignment: .leading)
+                    if let target = watchTarget {   // Start watching / Resume
+                        HStack(spacing: 28) {
+                            Button { state.selection = target.programme } label: {
+                                HStack(spacing: 14) { Image(systemName: "play.fill"); Text(target.label) }
+                            }.buttonStyle(PrimaryPlayButtonStyle()).focused($playButtonFocused)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(target.label == "Resume" ? "Continue" : target.label).font(.system(size: 22)).foregroundStyle(.secondary)
+                                Text(target.subtitle).font(.system(size: 30, weight: .semibold)).lineLimit(1)
+                            }
+                        }.padding(.vertical, 8).focusSection()
+                    }
+                }.frame(maxWidth: .infinity, minHeight: 400, alignment: .bottomLeading)
+                    .background { CinematicBackdrop(url: headerImage).padding(.horizontal, -60).padding(.top, -60) }
                 if state.show == nil && state.error == nil { ProgressView("Getting series and episodes…") }
                 if let error = state.error { Text(error).foregroundStyle(.orange); Button("Retry") { state.retry += 1 } }
                 if orderedSeries.count > 1 {
