@@ -33,6 +33,17 @@ struct CatalogueShow: Codable, Identifiable, Hashable {
     var uhdEpisodeCount: Int? = nil
     var discoveryEpisodeID: String? = nil
     var portraitImage: URL? = nil
+    /// BBC's display genre for the programme (`labels.category`, e.g. "Crime Drama"), when the listing has one.
+    var genreLabel: String? = nil
+    /// Small line under the title on programme cards: "BBC One · 12 episodes", else the genre; nil when nothing is known.
+    var cardDetail: String? {
+        var parts = [String]()
+        let brand = channel.trimmingCharacters(in: .whitespaces)
+        if !brand.isEmpty, brand != "BBC" { parts.append(brand) }
+        if !singleEpisode, expectedEpisodes > 1 { parts.append("\(expectedEpisodes) episodes") }
+        if parts.isEmpty, let genre = genreLabel?.trimmingCharacters(in: .whitespaces), !genre.isEmpty { parts.append(genre) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
     var series: [CatalogueSeries] {
         if let numbered = Self.seriesFromSubtitles(episodes) { return numbered }
         var order = [String](), groups = [String: [CatalogueEpisode]]()
@@ -196,6 +207,7 @@ struct CatalogueAPI {
             categories: value["categories"] as? [String] ?? [], expectedEpisodes: count, singleEpisode: single,
             episodes: children, indexedAt: single && children.count >= count ? Date() : nil)
         show.portraitImage = portraitImage(value["images"])
+        show.genreLabel = (value["labels"] as? [String: Any])?["category"] as? String
         show.uhdListed = children.contains { $0.programme.uhdListed == true } ? true : nil
         show.hdrListed = children.contains { $0.programme.uhdListed == true && $0.programme.hdrListed == true }
         return show

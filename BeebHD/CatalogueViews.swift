@@ -812,7 +812,9 @@ struct ShowCard: View {
             ProgrammeThumbnail(url: show.image, uhd: show.uhdListed == true, hdr: show.hdrListed == true)
             Text(show.title).font(.system(size: 26, weight: .semibold)).lineLimit(2)
                 .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64, alignment: .topLeading)
-
+            if let detail = show.cardDetail {
+                Text(detail).font(.system(size: 21)).foregroundStyle(.secondary).lineLimit(1)
+            }
         }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
