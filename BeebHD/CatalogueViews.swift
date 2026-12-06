@@ -194,7 +194,7 @@ struct HomeView: View {
             ZStack {
                 Color.beebBackground.ignoresSafeArea()
                 if tab == .home && modern && !profiles.kidsMode {
-                    DiscoveryHome(catalogue: catalogue, library: library, state: homeState,
+                    DiscoveryHome(catalogue: catalogue, index: index, library: library, state: homeState,
                                   header: navigationIcon, menuOpen: sidebarOpen,
                                   focusHeader: focusNavigation)
                 } else {
@@ -204,7 +204,7 @@ struct HomeView: View {
                             switch tab {
                             case .home:
                                 if profiles.kidsMode { KidsHomeView(catalogue: catalogue, library: library) }
-                                else { ClassicDiscoveryHome(catalogue: catalogue, library: library, state: homeState) }
+                                else { ClassicDiscoveryHome(catalogue: catalogue, index: index, library: library, state: homeState) }
                             case .uhd: UHDCategoryView(index: index, catalogue: catalogue, library: library)
                             case .browse: BrowseView(catalogue: catalogue, library: library, index: index)
                             case .search: CatalogueSearchView(index: index, catalogue: catalogue, library: library)
@@ -354,6 +354,7 @@ private struct BannerRotationKey: Hashable { let index: Int; let count: Int; let
 @MainActor final class HomeState: ObservableObject { @Published var banner = 0; @Published var heroFocusRequest = 0; @Published var scrollTopRequest = 0 }
 struct DiscoveryHome<Header: View>: View {
     @ObservedObject var catalogue: CatalogueStore
+    @ObservedObject var index: CatalogueIndexStore
     @ObservedObject var library: Library
     @ObservedObject var state: HomeState
     let header: Header
@@ -448,18 +449,10 @@ struct DiscoveryHome<Header: View>: View {
                     if let error = catalogue.error { Text(error).foregroundStyle(.orange).font(.callout) }
                     if let feed = catalogue.home {
                     ContinueWatchingRow(catalogue: catalogue, library: library)
-                    ForEach(feed.rows) { row in
-                        VStack(alignment: .leading, spacing: 18) {
-                            Text(row.title).font(.title2).bold()
-                            ScrollView(.horizontal) {
-                                LazyHStack(spacing: 28) {
-                                    ForEach(row.shows) { show in
-                                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { HomeProgrammeCard(show: show, poster: row.usesPosters).frame(width: row.usesPosters ? 260 : CardMetrics.row) }.buttonStyle(ProgrammeCardStyle()).accessibilityLabel(show.title).focused($focusedCard, equals: "\(row.id):\(show.id)").programmeMenu(show, library: library)
-                                    }
-                                }.padding(.vertical, 30).padding(.horizontal, 24)
-                            }.scrollClipDisabled().padding(.horizontal, -24)
-                        }
-                    }
+                    // "Because you watched …" rows go after BBC's first two rows.
+                    ForEach(feed.rows.prefix(2)) { row in HomeShowRow(row: row, catalogue: catalogue, library: library, focusedCard: $focusedCard) }
+                    BecauseYouWatchedRows(index: index, catalogue: catalogue, library: library, focusedCard: $focusedCard)
+                    ForEach(feed.rows.dropFirst(2)) { row in HomeShowRow(row: row, catalogue: catalogue, library: library, focusedCard: $focusedCard) }
                 } else if catalogue.loading { ProgressView("Getting the latest programmes…") }
                 else { Button("Retry homepage") { Task { await catalogue.refreshHome(force: true) } } }
                 }.disabled(menuOpen).padding(.leading, menuOpen ? 368 : 64).padding(.trailing, 64)
@@ -531,8 +524,56 @@ struct DiscoveryHome<Header: View>: View {
     }
 
 }
+/// One home row of programme cards (BBC's rows and the "Because you watched" rows).
+private struct HomeShowRow: View {
+    let row: HomeRow
+    @ObservedObject var catalogue: CatalogueStore
+    @ObservedObject var library: Library
+    let focusedCard: FocusState<String?>.Binding
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(row.title).font(.title2).bold().lineLimit(1)
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 28) {
+                    ForEach(row.shows) { show in
+                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { HomeProgrammeCard(show: show, poster: row.usesPosters).frame(width: row.usesPosters ? 260 : CardMetrics.row) }.buttonStyle(ProgrammeCardStyle()).accessibilityLabel(show.title).focused(focusedCard, equals: "\(row.id):\(show.id)").programmeMenu(show, library: library)
+                    }
+                }.padding(.vertical, 30).padding(.horizontal, 24)
+            }.scrollClipDisabled().padding(.horizontal, -24)
+        }
+    }
+}
+/// Remembers the last "Because you watched" result, so it's worked out again only when the history order or the
+/// catalogue index changes, not on every focus move.
+@MainActor private final class BecauseYouWatchedMemo: ObservableObject {
+    private var key = ""
+    private var cached: [HomeRow] = []
+    func rows(records: [WatchRecord], index: CatalogueIndexStore) -> [HomeRow] {
+        let key = "\(index.searchRevision)|" + records.prefix(12).map(\.id).joined(separator: ",")
+        if key != self.key {
+            self.key = key
+            cached = BecauseYouWatched.rows(records: records, catalogue: index.snapshot.catalogue)
+        }
+        return cached
+    }
+}
+/// Up to two "Because you watched <Title>" rows (C4); nothing at all when there is no history or no match.
+private struct BecauseYouWatchedRows: View {
+    @ObservedObject var index: CatalogueIndexStore
+    @ObservedObject var catalogue: CatalogueStore
+    @ObservedObject var library: Library
+    let focusedCard: FocusState<String?>.Binding
+    @EnvironmentObject private var history: WatchHistory
+    @StateObject private var memo = BecauseYouWatchedMemo()
+    var body: some View {
+        ForEach(memo.rows(records: history.records, index: index)) { row in
+            HomeShowRow(row: row, catalogue: catalogue, library: library, focusedCard: focusedCard)
+        }
+    }
+}
 private struct ClassicDiscoveryHome: View {
     @ObservedObject var catalogue: CatalogueStore
+    @ObservedObject var index: CatalogueIndexStore
     @ObservedObject var library: Library
     @ObservedObject var state: HomeState
     @Environment(\.scenePhase) private var phase
@@ -586,18 +627,10 @@ private struct ClassicDiscoveryHome: View {
                         .padding(.bottom, 30)
                     }
                     ContinueWatchingRow(catalogue: catalogue, library: library)
-                    ForEach(feed.rows) { row in
-                        VStack(alignment: .leading, spacing: 18) {
-                            Text(row.title).font(.title2).bold()
-                            ScrollView(.horizontal) {
-                                LazyHStack(spacing: 28) {
-                                    ForEach(row.shows) { show in
-                                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { HomeProgrammeCard(show: show, poster: row.usesPosters).frame(width: row.usesPosters ? 260 : CardMetrics.row) }.buttonStyle(ProgrammeCardStyle()).accessibilityLabel(show.title).focused($focusedCard, equals: "\(row.id):\(show.id)").programmeMenu(show, library: library)
-                                    }
-                                }.padding(.vertical, 30).padding(.horizontal, 24)
-                            }.scrollClipDisabled().padding(.horizontal, -24)
-                        }
-                    }
+                    // "Because you watched …" rows go after BBC's first two rows.
+                    ForEach(feed.rows.prefix(2)) { row in HomeShowRow(row: row, catalogue: catalogue, library: library, focusedCard: $focusedCard) }
+                    BecauseYouWatchedRows(index: index, catalogue: catalogue, library: library, focusedCard: $focusedCard)
+                    ForEach(feed.rows.dropFirst(2)) { row in HomeShowRow(row: row, catalogue: catalogue, library: library, focusedCard: $focusedCard) }
                 } else if catalogue.loading { ProgressView("Getting the latest programmes…") }
                 else { Button("Retry homepage") { Task { await catalogue.refreshHome(force: true) } } }
             }.padding(.horizontal, 64).padding(.vertical, 26)

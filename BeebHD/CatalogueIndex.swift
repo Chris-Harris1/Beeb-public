@@ -194,3 +194,51 @@ actor CatalogueSearchWorker {
         return result
     }
 }
+
+/// "Because you watched …" rows on the home screen (C4). BBC has no public "more like this" endpoint, so related
+/// programmes come from the local catalogue index: programmes sharing the watched programme's BBC sub-genres
+/// (e.g. comedy-sitcoms, drama-crime) rank first, then those sharing a genre. The programme itself, anything already
+/// in the watch history and anything shown in an earlier row are left out; rows with nothing to show are dropped.
+enum BecauseYouWatched {
+    /// Categories that say nothing about what a programme is like: access services, nations and the archive.
+    private static let ignored: Set<String> = ["audio-described", "signed", "archive", "northern-ireland", "scotland", "wales"]
+    /// BBC's top-level genres (`/categories`); every other category id is a sub-genre and counts for more.
+    private static let genres: Set<String> = ["drama-and-soaps", "films", "comedy", "documentaries", "sport", "news", "entertainment",
+                                              "music", "food", "lifestyle", "history", "science-and-nature", "arts", "cbeebies", "cbbc"]
+    static func rows(records: [WatchRecord], catalogue: [CatalogueShow], limit: Int = 2, perRow: Int = 12) -> [HomeRow] {
+        guard !catalogue.isEmpty, !records.isEmpty else { return [] }
+        let byID = Dictionary(catalogue.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var watched = Set<String>()
+        for record in records {
+            if let id = record.show?.id { watched.insert(id) }
+            if let id = record.episode.programme.showID { watched.insert(id) }
+            watched.insert(record.episode.id)
+        }
+        var rows = [HomeRow](), used = Set<String>(), sources = Set<String>()
+        for record in records.sorted(by: { $0.updatedAt > $1.updatedAt }) {
+            guard rows.count < limit else { break }
+            guard let sourceID = record.show?.id ?? record.episode.programme.showID, sources.insert(sourceID).inserted,
+                  let source = byID[sourceID] ?? record.show else { continue }
+            let tags = Set(source.categories).subtracting(ignored)
+            guard !tags.isEmpty else { continue }
+            let scored = catalogue.compactMap { candidate -> (show: CatalogueShow, score: Int, order: UInt64)? in
+                guard candidate.id != sourceID, !watched.contains(candidate.id), !used.contains(candidate.id) else { return nil }
+                var score = 0
+                for tag in candidate.categories where tags.contains(tag) { score += genres.contains(tag) ? 1 : 3 }
+                guard score > 0 else { return nil }
+                return (candidate, score, mix(sourceID + candidate.id))
+            }.sorted { $0.score != $1.score ? $0.score > $1.score : $0.order < $1.order }
+            let picks = scored.prefix(perRow).map(\.show)
+            guard !picks.isEmpty else { continue }
+            for show in picks { used.insert(show.id) }
+            rows.append(HomeRow(id: "because-\(sourceID)", title: "Because you watched \(source.title)", shows: Array(picks)))
+        }
+        return rows
+    }
+    /// FNV-1a: a stable tie-break, so equal matches aren't always A–Z yet don't reshuffle on every redraw.
+    private static func mix(_ text: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in text.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
+        return hash
+    }
+}
