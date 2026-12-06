@@ -74,7 +74,7 @@ struct CatalogueShow: Codable, Identifiable, Hashable {
     /// Long-running programmes (Have I Got News for You) often come without series slices, so every episode lands
     /// in one list that opens at the oldest series. When the subtitles name two or more series ("Series 72:
     /// Episode 7"), group by them instead. Specials join the series broadcast nearest to them (within six weeks);
-    /// any others form a Specials group, kept first so the newest series stays last (the default tab).
+    /// any others form a Specials group. (The programme page orders the tabs: EpisodeSequence.orderedSeries.)
     private static let subtitleSeriesPattern = try! NSRegularExpression(pattern: "^\\s*(?:series|season)\\s+(\\d+)\\b", options: .caseInsensitive)
     private static let fractionalDates: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return formatter

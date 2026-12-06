@@ -918,15 +918,25 @@ struct ShowCard: View {
     // series and each series' oldest-first order are computed once per episode list, not on every redraw.
     private var cacheKey = ""
     private var cachedSeries: [CatalogueSeries] = []
+    private var cachedNewestSeries: [CatalogueSeries] = []
+    private var cachedSeriesOfEpisode: [String: String] = [:]
     private var cachedOrder: [String: [CatalogueEpisode]] = [:]
     private func refresh(_ show: CatalogueShow) {
         let key = "\(show.id)|\(show.indexedAt?.timeIntervalSince1970 ?? 0)|\(show.episodes.count)|\(show.episodes.first?.id ?? "")|\(show.episodes.last?.id ?? "")"
         guard key != cacheKey else { return }
         cacheKey = key
-        cachedSeries = EpisodeSequence.orderedSeries(show.series)
+        let merged = EpisodeSequence.mergedSeries(show.series)
+        cachedSeries = EpisodeSequence.orderedSeries(merged)
+        cachedNewestSeries = EpisodeSequence.orderedSeries(merged, newestFirst: true)
+        cachedSeriesOfEpisode = [:]
+        for series in cachedSeries { for episode in series.episodes where cachedSeriesOfEpisode[episode.id] == nil { cachedSeriesOfEpisode[episode.id] = series.id } }
         cachedOrder = [:]
     }
+    /// Oldest series first, extras after their series (Start watching begins at the first of these).
     func series(of show: CatalogueShow) -> [CatalogueSeries] { refresh(show); return cachedSeries }
+    /// The series tabs, in the episode sort's direction: newest series leftmost under Newest first.
+    func tabs(of show: CatalogueShow) -> [CatalogueSeries] { refresh(show); return newestFirst ? cachedNewestSeries : cachedSeries }
+    func seriesIDOfEpisode(_ episodeID: String, in show: CatalogueShow) -> String? { refresh(show); return cachedSeriesOfEpisode[episodeID] }
     /// Oldest first (series order, episode position, then date), as EpisodeSequence.ordered.
     func episodes(of series: CatalogueSeries, in show: CatalogueShow) -> [CatalogueEpisode] {
         refresh(show)
@@ -956,12 +966,16 @@ struct CatalogueShowView: View {
     /// What the big button should open: resume the part-watched episode, the next one after a finished one,
     /// or the first episode of the oldest series.
     private var watchTarget: (label: String, programme: Programme, subtitle: String)? {
-        if let record = history.records.first(where: { $0.id == current.id }) {
-            if !record.completed { return ("Resume", record.episode.programme, record.episode.subtitle) }
-            if let next = record.nextEpisode { return ("Next episode", next.programme, next.subtitle) }
-        }
+        if let target = historyTarget { return target }
         guard let series = orderedSeries.first, let first = state.episodes(of: series, in: current).first else { return nil }
         return ("Start watching", first.programme, first.subtitle)
+    }
+    /// Resume the part-watched episode, or the next one after a finished one, from viewing history.
+    private var historyTarget: (label: String, programme: Programme, subtitle: String)? {
+        guard let record = history.records.first(where: { $0.id == current.id }) else { return nil }
+        if !record.completed { return ("Resume", record.episode.programme, record.episode.subtitle) }
+        if let next = record.nextEpisode { return ("Next episode", next.programme, next.subtitle) }
+        return nil
     }
     var current: CatalogueShow { state.show ?? show }
     /// "BBC One · 3 series · 24 episodes · Drama, Crime"
@@ -983,8 +997,16 @@ struct CatalogueShowView: View {
     /// Two full rows of the four-column grid; smaller pages keep opening a long-running show quick.
     static let episodesPerPage = 8
     var orderedSeries: [CatalogueSeries] { state.series(of: current) }
+    var seriesTabs: [CatalogueSeries] { state.tabs(of: current) }
+    /// The chosen tab; until one is chosen, the series holding the Resume/Next episode, else the first tab.
+    var selectedSeriesID: String? {
+        if !state.seriesID.isEmpty, orderedSeries.contains(where: { $0.id == state.seriesID }) { return state.seriesID }
+        if let target = historyTarget, let id = state.seriesIDOfEpisode(target.programme.id, in: current) { return id }
+        return seriesTabs.first?.id
+    }
     var selectedEpisodes: [CatalogueEpisode] {
-        let group = orderedSeries.first { $0.id == state.seriesID } ?? orderedSeries.last   // newest series by default
+        let id = selectedSeriesID
+        let group = orderedSeries.first { $0.id == id }
         var episodes = group.map { state.episodes(of: $0, in: current) } ?? []
         if state.newestFirst { episodes.reverse() }
         return ProfileStore.shared.kidsMode ? episodes.filter { ($0.programme.guidance ?? "").isEmpty } : episodes
@@ -1027,9 +1049,9 @@ struct CatalogueShowView: View {
                 if orderedSeries.count > 1 {
                     ScrollView(.horizontal) {
                         HStack(spacing: 20) {
-                            ForEach(orderedSeries) { series in
+                            ForEach(seriesTabs) { series in
                                 Button(series.title) { state.seriesID = series.id; state.episodePage = 1; gridFocusRequested = true }
-                                    .buttonStyle(SeriesTabStyle(selected: (state.seriesID.isEmpty ? orderedSeries.last?.id : state.seriesID) == series.id))
+                                    .buttonStyle(SeriesTabStyle(selected: selectedSeriesID == series.id))
                             }
                         }.padding(.vertical, 30).padding(.horizontal, 24)
                     }.scrollClipDisabled().padding(.horizontal, -24).focusSection()   // Up from any episode lands here

@@ -12,6 +12,15 @@ import Foundation
         precondition(EpisodeSequence.ordered(show.episodes).map(\.id) == [one.id, two.id, three.id, nextSeries.id], "Programme page starts at Episode 1, in series order")
         precondition(EpisodeSequence.orderedSeries(show.series).map(\.title) == ["Series 1", "Series 2"], "Series 1 is initially selected even when BBC returns the newest series first")
         precondition(EpisodeSequence.next(after: one, in: show)?.id == two.id, "API newest-first must not reverse watch order")
+        func group(_ id: String, _ title: String, _ episodes: [CatalogueEpisode]) -> CatalogueSeries { CatalogueSeries(id: id, title: title, episodes: episodes) }
+        let s23 = episode("p0000023", season: 23, number: 1), s24 = episode("p0000024", season: 24, number: 1)
+        let x1 = episode("p0000101", season: 24, number: 2), x2 = episode("p0000102", season: 24, number: 3)
+        let strictly = [group("a", "Series 23", [s23]), group("b", "Series 24 Extras", [x1]), group("c", "Series 24", [s24]),
+                        group("d", "Series 24 Extras", [x2]), group("e", "Series 24 Extras", [x1, x2]), group("f", "Clips", [])]
+        precondition(EpisodeSequence.orderedSeries(strictly, newestFirst: true).map(\.title) == ["Series 24", "Series 24 Extras", "Series 23", "Clips"], "Newest series first, extras after their series, duplicates merged")
+        precondition(EpisodeSequence.orderedSeries(strictly).map(\.title) == ["Series 23", "Series 24", "Series 24 Extras", "Clips"], "Oldest first keeps extras after their series")
+        precondition(EpisodeSequence.orderedSeries(strictly).first { $0.title == "Series 24 Extras" }?.episodes.map(\.id) == [x1.id, x2.id], "Merged extras keep each episode once")
+        precondition(EpisodeSequence.orderedSeries([group("y", "2025: The Tour", [one]), group("z", "2026: The Tour", [two])], newestFirst: true).map(\.id) == ["z", "y"], "Year-titled series sort by year")
         precondition(EpisodeSequence.next(after: three, in: show)?.id == nextSeries.id, "Advance to the first episode of the next series")
         precondition(EpisodeSequence.next(after: nextSeries, in: show) == nil, "Final episode has no invented successor")
         show.episodes.removeAll { $0.id == one.id }
