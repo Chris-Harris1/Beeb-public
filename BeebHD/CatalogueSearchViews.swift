@@ -53,7 +53,9 @@ struct CatalogueSearchView: View {
     @ObservedObject var catalogue: CatalogueStore
     @ObservedObject var library: Library
     @Environment(\.scenePhase) private var phase
-    @State private var query = ""
+    /// The last query, kept while the app runs so switching tabs and back doesn't clear Search.
+    nonisolated(unsafe) static var lastQuery = ""
+    @State private var query = CatalogueSearchView.lastQuery
     @State private var results: [CatalogueShow] = []
     @State private var searching = false
     @State private var recent: [String] = RecentSearches.load()
@@ -102,6 +104,7 @@ struct CatalogueSearchView: View {
             }.padding(60)
         }
         .searchable(text: $query, prompt: "Search")
+        .onChange(of: query) { _, value in Self.lastQuery = value }
         .task(id: SearchRequest(query: query, revision: index.searchRevision)) {
             guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 results = []; searching = false; recent = RecentSearches.load(); return

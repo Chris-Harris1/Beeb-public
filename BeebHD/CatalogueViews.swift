@@ -632,7 +632,11 @@ private struct ClassicDiscoveryHome: View {
     }
 
 }
-@MainActor final class BrowseState: ObservableObject { @Published var mode = "Categories" }
+@MainActor final class BrowseState: ObservableObject {
+    /// Kept for the app's lifetime so Browse reopens on the mode you left it in.
+    static let shared = BrowseState()
+    @Published var mode = "Categories"
+}
 struct BrowseView: View {
     @Environment(\.beebFocusMemory) private var focusMemory
     @Environment(\.beebOpenSidebar) private var openSidebar
@@ -641,7 +645,7 @@ struct BrowseView: View {
     @ObservedObject var library: Library
     @ObservedObject var index: CatalogueIndexStore
     @AppStorage("display4KUHDCategory") private var display4KUHDCategory = true
-    @StateObject private var state = BrowseState()
+    @StateObject private var state = BrowseState.shared
     @FocusState private var categoryFocus: String?
     var body: some View {
         ScrollView {
