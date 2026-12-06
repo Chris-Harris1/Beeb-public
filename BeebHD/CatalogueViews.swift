@@ -913,7 +913,7 @@ struct CatalogueShowView: View {
                         .frame(maxWidth: 1100, alignment: .leading)
                     if let target = watchTarget {   // Start watching / Resume
                         HStack(spacing: 28) {
-                            Button { state.selection = target.programme } label: {
+                            Button { state.playOnOpen = true; state.selection = target.programme } label: {
                                 HStack(spacing: 14) { Image(systemName: "play.fill"); Text(target.label) }
                             }.buttonStyle(PrimaryPlayButtonStyle()).focused($playButtonFocused)
                             VStack(alignment: .leading, spacing: 4) {
