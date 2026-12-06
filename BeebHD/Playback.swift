@@ -37,6 +37,9 @@ import CoreMedia
 }
 @MainActor final class PlaybackModel: ObservableObject {
     @Published var loading = false
+    /// The player is open but no picture yet: from the start request until the item is actually playing
+    /// (or fails, or is stopped). PlaybackScreen shows its loading indicator while this is true.
+    @Published private(set) var starting = false
     @Published var status = "Ready to play."
     @Published var error: String?
     @Published var qualityBadge: String?
@@ -95,10 +98,7 @@ import CoreMedia
         begin(programme: programme, tracking: context, title: programme.showTitle ?? programme.title, subtitle: programme.episodeSubtitle ?? "", minimumHeight: quality == .uhd ? 2160 : (quality == .hd && require1080 ? 1080 : 0), ready: ready) {
             if let sourceResolver = self.sourceResolver { return try await sourceResolver(programme, quality) }
             if quality == .automatic {
-                // Settings > Prefer HD (faster start), on by default: only try 4K for programmes BBC lists in 4K,
-                // rather than trying it first for every programme when BBC UHD is set up.
-                let preferHD = UserDefaults.standard.object(forKey: "preferHDFasterStart") as? Bool ?? true
-                let canTryUHD = preferHD ? programme.uhdListed == true : (UHDIdentityVault.isConfigured || programme.uhdListed == true)
+                let canTryUHD = UHDIdentityVault.isConfigured || programme.uhdListed == true
                 return try await PlaybackPolicy.bestSource(uhd: canTryUHD ? {
                     if UHDIdentityVault.isConfigured { return try await self.uhdAccess.source(for: programme) }
                     return try await UHDService().source(for: programme)
@@ -119,16 +119,17 @@ import CoreMedia
         if ProcessInfo.processInfo.environment["BEEB_TEST_FROM_START"] == "1" { startAtBeginning = true }
         #endif
         let wantsStart = startAtBeginning
-        begin(title: channel.current?.title ?? channel.title, subtitle: channel.title, minimumHeight: 0, isLive: true, ready: { [weak self] in
-            ready()
-            if wantsStart { Task { @MainActor [weak self] in await self?.watchFromStartWhenReady() } }
-        }) {
+        begin(title: channel.current?.title ?? channel.title, subtitle: channel.title, minimumHeight: 0, isLive: true, ready: ready) {
             #if DEBUG
             if ProcessInfo.processInfo.environment["BEEB_LIVE_ROUTE_VALIDATE"] == "1", let raw = ProcessInfo.processInfo.environment["BEEB_PLAYER_URL"], let url = URL(string: raw) { return PlaybackSource(url: url, requested1080: false) }
             #endif
             return try await DiscoveryAPI().liveSource(channel)
         }
         liveProgrammeStart = programmeStart
+        if wantsStart {
+            let id = generation
+            Task { @MainActor [weak self] in await self?.watchFromStartWhenReady(generation: id) }
+        }
     }
     /// Live: jump back to the start of the programme on air (or the earliest point the stream keeps).
     func watchFromStart() {
@@ -157,9 +158,11 @@ import CoreMedia
         guard let range = player.currentItem?.seekableTimeRanges.first?.timeRangeValue else { return }
         player.seek(to: range.start + CMTime(seconds: 2, preferredTimescale: 600))
     }
-    private func watchFromStartWhenReady() async {
-        for _ in 0..<150 {   // up to 15 s for the stream to become ready
-            if player.currentItem?.status == .readyToPlay { watchFromStart(); return }
+    private func watchFromStartWhenReady(generation id: UUID) async {
+        // The player opens before the stream is found, so allow for the lookup too: up to 75 s in all.
+        for _ in 0..<750 {
+            guard generation == id else { return }
+            if !loading, player.currentItem?.status == .readyToPlay { watchFromStart(); return }
             if player.currentItem?.status == .failed { return }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -273,8 +276,11 @@ import CoreMedia
             infoArtwork = PlaybackInfoArtwork.jpeg(from: data)
         }
         #endif
-        error = nil; loading = true; status = "Finding the best available stream…"
+        error = nil; loading = true; starting = true; status = "Finding the best available stream…"
         let id = generation
+        // Open the player now, with its loading indicator; the picture appears when the item plays (S7).
+        // Frame-rate matching still happens before the item is created, and confirm after it.
+        ready()
         operation = Task { [self] in
             defer { if generation == id { loading = false } }
             do {
@@ -282,7 +288,6 @@ import CoreMedia
                 guard id == generation else { return }
                 PlaybackStartup.mark("resolve")
                 #if os(tvOS)
-                status = "Matching your TV's frame rate…"
                 await DisplayMatcher.shared.prepare(for: source)
                 try Task.checkCancellation()
                 guard id == generation else { return }
@@ -293,13 +298,15 @@ import CoreMedia
                 guard id == generation else { return }
                 PlaybackStartup.mark("subs")
                 let item = AVPlayerItem(url: playbackURL)
-                Task { [weak self] in   // timings only: when the item is ready and when playback actually starts
+                Task { [weak self] in   // when the item is ready and when playback actually starts (timings; hides the loading indicator)
                     for _ in 0..<1200 {
                         guard let self, self.generation == id else { return }
                         if item.status == .readyToPlay { PlaybackStartup.mark("ready") }
-                        if item.status == .readyToPlay, self.player.timeControlStatus == .playing { PlaybackStartup.mark("play"); return }
+                        if item.status == .readyToPlay, self.player.timeControlStatus == .playing { PlaybackStartup.mark("play"); self.starting = false; return }
+                        if item.status == .failed { self.starting = false; return }
                         do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
                     }
+                    if let self, self.generation == id { self.starting = false }
                 }
                 applyInfo(to: item)
                 failedToEndObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] notification in
@@ -353,7 +360,7 @@ import CoreMedia
                 }
                 status = "Starting playback…"
                 let requiredHeight = max(minimumHeight, source.requestedHeight ?? 0)
-                ready(); player.play()
+                player.play()
                 #if DEBUG
                 if ProcessInfo.processInfo.environment["BEEB_LIVE_ROUTE_VALIDATE"] == "1" {
                     let values: [String: Any] = ["title": displayTitle, "channel": displaySubtitle, "isLive": isLive]
@@ -377,7 +384,7 @@ import CoreMedia
                         } else if seconds >= 40 { error = "No video arrived within 40 seconds. Close and retry."; player.pause(); return }
                     }
                 }
-            } catch { if !Task.isCancelled, generation == id { self.error = error.localizedDescription; status = "Unable to start playback." } }
+            } catch { if !Task.isCancelled, generation == id { self.error = error.localizedDescription; status = "Unable to start playback."; starting = false } }
         }
     }
     private func nativeSubtitleURL(for source: PlaybackSource) async -> URL {
@@ -492,7 +499,7 @@ import CoreMedia
         uhdAccess.stop()
         PlaybackActivity.active = false
         isLive = false; infoProgramme = nil; infoArtwork = nil
-        player.pause(); player.replaceCurrentItem(with: nil); loading = false; qualityBadge = nil
+        player.pause(); player.replaceCurrentItem(with: nil); loading = false; starting = false; qualityBadge = nil
     }
     #if DEBUG
     func startLiveLayoutValidation(url: URL) {
@@ -1004,10 +1011,23 @@ struct PlaybackScreen: View {
     var body: some View {
         ZStack {
             NativePlayer(model: model, closeScreen: { model.stop(); dismiss() }).ignoresSafeArea()
+            if model.starting && model.error == nil {
+                // Shown from the moment the player opens until the picture starts; Back still leaves (and stops).
+                VStack(spacing: 26) {
+                    ProgressView().scaleEffect(1.5).padding(.bottom, 10)
+                    Text(model.displayTitle).font(.system(size: 44, weight: .bold)).lineLimit(2).multilineTextAlignment(.center)
+                    if !model.displaySubtitle.isEmpty, model.displaySubtitle != model.displayTitle {
+                        Text(model.displaySubtitle).font(.system(size: 28)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Text(model.status).font(.system(size: 24)).foregroundStyle(.secondary).lineLimit(1)
+                }.frame(maxWidth: 1300).padding(60)
+                    .allowsHitTesting(false).accessibilityElement(children: .combine)
+            }
             if let error = model.error {
                 VStack(spacing: 24) {
                     Text(error).foregroundStyle(.orange).frame(maxWidth: 850)
                     Button("Close player") { dismiss() }
+                    Text("Or press Back.").font(.system(size: 22)).foregroundStyle(.secondary)
                 }.padding(35).background(.black.opacity(0.9)).cornerRadius(16)
             }
         }
@@ -1126,6 +1146,8 @@ struct ReviewPlaybackView: View {
         var stated = source.frameRate.map { Float($0) }
         if stated == nil { stated = await Self.statedRate(in: source.url)?.rate }
         let rate = stated.flatMap(Self.standardFrameRate) ?? 50   // BBC states FRAME-RATE in its master playlists
+        // Back pressed while the rate was being looked up: the player has already reset the display; don't switch it.
+        guard !Task.isCancelled else { return }
         guard let format = Self.format(height: source.requestedHeight ?? 1080, hlg: source.videoRange == "HLG") else { return }
         apply(AVDisplayCriteria(refreshRate: rate, formatDescription: format), rate: rate, in: window)
         // Hold playback until the TV has switched, so the opening seconds aren't lost behind a blank screen.

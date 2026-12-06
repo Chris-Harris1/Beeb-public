@@ -33,6 +33,35 @@ struct CatalogueShow: Codable, Identifiable, Hashable {
     var uhdEpisodeCount: Int? = nil
     var discoveryEpisodeID: String? = nil
     var portraitImage: URL? = nil
+    /// BBC's display genre for the programme (`labels.category`, e.g. "Crime Drama"), when the listing has one.
+    var genreLabel: String? = nil
+    /// Home cards: a short status label from BBC's editorial subtitle ("ALL EPISODES", "NEW EPISODES", "NEW SERIES").
+    var editorialLabel: String? = nil
+    /// BBC's homepage `subtitle.editorial` is mostly a free-text tagline ("Naughty or iced?"); only the status
+    /// phrases are turned into a label, anything else gives nil. (`labels.editorial` exists but is always null.)
+    static func editorialLabel(from subtitle: String) -> String? {
+        let text = subtitle.trimmingCharacters(in: .whitespaces).lowercased()
+        if text.hasPrefix("all episodes") { return "ALL EPISODES" }
+        if text.hasPrefix("new series") { return "NEW SERIES" }
+        if text.hasPrefix("new episode") { return "NEW EPISODES" }
+        return nil
+    }
+    /// Small line under the title on programme cards: "BBC One · 12 episodes", else the genre; nil when nothing is known.
+    var cardDetail: String? {
+        var parts = [String]()
+        let brand = channel.trimmingCharacters(in: .whitespaces)
+        if !brand.isEmpty, brand != "BBC" { parts.append(brand) }
+        if !singleEpisode, expectedEpisodes > 1 { parts.append("\(expectedEpisodes) episodes") }
+        if parts.isEmpty, let genre = genreLabel?.trimmingCharacters(in: .whitespaces), !genre.isEmpty { parts.append(genre) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+    /// Kids profiles search only programmes that BBC files under CBeebies or CBBC *and* that come from the CBeebies
+    /// or CBBC channel. Anything without both (including listings with no category data) is left out.
+    var isForChildren: Bool {
+        let kids = ["cbeebies", "cbbc"]
+        return categories.contains { kids.contains($0.lowercased()) }
+            && kids.contains(channel.trimmingCharacters(in: .whitespaces).lowercased())
+    }
     var series: [CatalogueSeries] {
         if let numbered = Self.seriesFromSubtitles(episodes) { return numbered }
         var order = [String](), groups = [String: [CatalogueEpisode]]()
@@ -196,6 +225,7 @@ struct CatalogueAPI {
             categories: value["categories"] as? [String] ?? [], expectedEpisodes: count, singleEpisode: single,
             episodes: children, indexedAt: single && children.count >= count ? Date() : nil)
         show.portraitImage = portraitImage(value["images"])
+        show.genreLabel = (value["labels"] as? [String: Any])?["category"] as? String
         show.uhdListed = children.contains { $0.programme.uhdListed == true } ? true : nil
         show.hdrListed = children.contains { $0.programme.uhdListed == true && $0.programme.hdrListed == true }
         return show

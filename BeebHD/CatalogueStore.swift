@@ -138,12 +138,12 @@ struct PageSnapshot: Codable { let shows: [CatalogueShow]; let page: Int; let to
     init(api: DiscoveryAPI = DiscoveryAPI()) { self.api = api }
     private var page = 0
     var hasMore: Bool { page == 0 || shows.count < count }
-    func next(category: String?, letter: String?) async {
+    func next(category: String?, letter: String?, sort: String? = nil) async {
         guard !loading, hasMore else { return }
         loading = true; error = nil
         defer { loading = false }
         do {
-            let result = try await api.page(category: category, letter: letter, page: page + 1)
+            let result = try await api.page(category: category, letter: letter, sort: sort, page: page + 1)
             try Task.checkCancellation()
             guard result.page == page+1 else {throw BBCError.message("The catalogue could not continue. Please retry.")}
             let existing = Set(shows.map(\.id));let added = result.shows.filter {!existing.contains($0.id)}

@@ -75,6 +75,8 @@ struct DiscoveryAPI {
                 var show = CatalogueShow(id: showID, title: title, summary: summary, image: image, letter: "", channel: "BBC",
                     categories: [], expectedEpisodes: showID == episodeID ? 1 : 0, singleEpisode: showID == episodeID, episodes: [], indexedAt: nil)
                 show.portraitImage = CatalogueAPI.portraitImage(e["image"])
+                show.genreLabel = (e["labels"] as? [String: Any])?["category"] as? String
+                show.editorialLabel = CatalogueShow.editorialLabel(from: text(e["subtitle"], ["editorial"]))
                 shows.append(show)
                 let plainArtwork = text(e["image"], ["promotional", "default"])
                 let large = plainArtwork.replacingOccurrences(of: "{recipe}", with: "1920x1080")
@@ -101,15 +103,23 @@ struct DiscoveryAPI {
             return Genre(id: id, title: title)
         }
     }
-    func page(category: String? = nil, letter: String? = nil, page: Int) async throws -> CataloguePage {
+    /// `sort` (categories only): "title" (A–Z, BBC's default) or "recent" (newest on iPlayer first); BBC rejects others.
+    func page(category: String? = nil, letter: String? = nil, sort: String? = nil, page: Int) async throws -> CataloguePage {
         let path: String, key: String
         if let category {
             guard category.range(of: "^[a-z0-9-]+$", options: .regularExpression) != nil else { throw BBCError.message("Unknown category.") }
             path = "categories/\(category)/programmes"; key = "category_programmes"
+            if let sort, ["title", "recent"].contains(sort) {
+                let data = try await fetch(URL(string: "https://ibl.api.bbc.co.uk/ibl/v1/\(path)?page=\(page)&per_page=30&sort=\(sort)")!)
+                return try Self.cataloguePage(data, key: key, page: page, letter: nil)
+            }
         } else if let letter, CatalogueAPI.letters.contains(letter) {
             path = "atoz/\(letter)/programmes"; key = "atoz_programmes"
         } else { throw BBCError.message("Choose a category or letter.") }
         let data = try await fetch(URL(string: "https://ibl.api.bbc.co.uk/ibl/v1/\(path)?page=\(page)&per_page=30")!)
+        return try Self.cataloguePage(data, key: key, page: page, letter: letter)
+    }
+    private static func cataloguePage(_ data: Data, key: String, page: Int, letter: String?) throws -> CataloguePage {
         let body = try CatalogueAPI.container(data, key: key)
         guard body["page"] as? Int == page, let perPage = body["per_page"] as? Int, perPage <= 30,
               (body["elements"] as? [[String: Any]])?.count ?? 0 <= 30 else {

@@ -23,7 +23,7 @@ struct HomeView: View {
     @AppStorage("modernNavigation") private var modernNavigation = "Sidebar"
     @AppStorage("display4KUHDCategory") private var display4KUHDCategory = true
     private var visibleTabs: [BeebTab] {
-        BeebTab.allCases.filter { (display4KUHDCategory || $0 != .uhd) && (!ProfileStore.shared.kidsMode || [.home, .live, .saved].contains($0)) }
+        BeebTab.allCases.filter { (display4KUHDCategory || $0 != .uhd) && (!ProfileStore.shared.kidsMode || [.home, .search, .live, .saved].contains($0)) }
     }
     private var modern: Bool { homescreenLayout == "Modern" }
     private var usesSidebar: Bool { modern && modernNavigation == "Sidebar" }
@@ -194,7 +194,7 @@ struct HomeView: View {
             ZStack {
                 Color.beebBackground.ignoresSafeArea()
                 if tab == .home && modern && !profiles.kidsMode {
-                    DiscoveryHome(catalogue: catalogue, library: library, state: homeState,
+                    DiscoveryHome(catalogue: catalogue, index: index, library: library, state: homeState,
                                   header: navigationIcon, menuOpen: sidebarOpen,
                                   focusHeader: focusNavigation)
                 } else {
@@ -204,7 +204,7 @@ struct HomeView: View {
                             switch tab {
                             case .home:
                                 if profiles.kidsMode { KidsHomeView(catalogue: catalogue, library: library) }
-                                else { ClassicDiscoveryHome(catalogue: catalogue, library: library, state: homeState) }
+                                else { ClassicDiscoveryHome(catalogue: catalogue, index: index, library: library, state: homeState) }
                             case .uhd: UHDCategoryView(index: index, catalogue: catalogue, library: library)
                             case .browse: BrowseView(catalogue: catalogue, library: library, index: index)
                             case .search: CatalogueSearchView(index: index, catalogue: catalogue, library: library)
@@ -354,6 +354,7 @@ private struct BannerRotationKey: Hashable { let index: Int; let count: Int; let
 @MainActor final class HomeState: ObservableObject { @Published var banner = 0; @Published var heroFocusRequest = 0; @Published var scrollTopRequest = 0 }
 struct DiscoveryHome<Header: View>: View {
     @ObservedObject var catalogue: CatalogueStore
+    @ObservedObject var index: CatalogueIndexStore
     @ObservedObject var library: Library
     @ObservedObject var state: HomeState
     let header: Header
@@ -448,18 +449,10 @@ struct DiscoveryHome<Header: View>: View {
                     if let error = catalogue.error { Text(error).foregroundStyle(.orange).font(.callout) }
                     if let feed = catalogue.home {
                     ContinueWatchingRow(catalogue: catalogue, library: library)
-                    ForEach(feed.rows) { row in
-                        VStack(alignment: .leading, spacing: 18) {
-                            Text(row.title).font(.title2).bold()
-                            ScrollView(.horizontal) {
-                                LazyHStack(spacing: 28) {
-                                    ForEach(row.shows) { show in
-                                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { HomeProgrammeCard(show: show, poster: row.usesPosters).frame(width: row.usesPosters ? 260 : 360) }.buttonStyle(ProgrammeCardStyle()).accessibilityLabel(show.title).focused($focusedCard, equals: "\(row.id):\(show.id)").programmeMenu(show, library: library)
-                                    }
-                                }.padding(.vertical, 30).padding(.horizontal, 24)
-                            }.scrollClipDisabled().padding(.horizontal, -24)
-                        }
-                    }
+                    // "Because you watched …" rows go after BBC's first two rows.
+                    ForEach(feed.rows.prefix(2)) { row in HomeShowRow(row: row, catalogue: catalogue, library: library, focusedCard: $focusedCard) }
+                    BecauseYouWatchedRows(index: index, catalogue: catalogue, library: library, focusedCard: $focusedCard)
+                    ForEach(feed.rows.dropFirst(2)) { row in HomeShowRow(row: row, catalogue: catalogue, library: library, focusedCard: $focusedCard) }
                 } else if catalogue.loading { ProgressView("Getting the latest programmes…") }
                 else { Button("Retry homepage") { Task { await catalogue.refreshHome(force: true) } } }
                 }.disabled(menuOpen).padding(.leading, menuOpen ? 368 : 64).padding(.trailing, 64)
@@ -531,8 +524,56 @@ struct DiscoveryHome<Header: View>: View {
     }
 
 }
+/// One home row of programme cards (BBC's rows and the "Because you watched" rows).
+private struct HomeShowRow: View {
+    let row: HomeRow
+    @ObservedObject var catalogue: CatalogueStore
+    @ObservedObject var library: Library
+    let focusedCard: FocusState<String?>.Binding
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(row.title).font(.title2).bold().lineLimit(1)
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 28) {
+                    ForEach(row.shows) { show in
+                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { HomeProgrammeCard(show: show, poster: row.usesPosters).frame(width: row.usesPosters ? 260 : CardMetrics.row) }.buttonStyle(ProgrammeCardStyle()).accessibilityLabel(show.title).focused(focusedCard, equals: "\(row.id):\(show.id)").programmeMenu(show, library: library)
+                    }
+                }.padding(.vertical, 30).padding(.horizontal, 24)
+            }.scrollClipDisabled().padding(.horizontal, -24)
+        }
+    }
+}
+/// Remembers the last "Because you watched" result, so it's worked out again only when the history order or the
+/// catalogue index changes, not on every focus move.
+@MainActor private final class BecauseYouWatchedMemo: ObservableObject {
+    private var key = ""
+    private var cached: [HomeRow] = []
+    func rows(records: [WatchRecord], index: CatalogueIndexStore) -> [HomeRow] {
+        let key = "\(index.searchRevision)|" + records.prefix(12).map(\.id).joined(separator: ",")
+        if key != self.key {
+            self.key = key
+            cached = BecauseYouWatched.rows(records: records, catalogue: index.snapshot.catalogue)
+        }
+        return cached
+    }
+}
+/// Up to two "Because you watched <Title>" rows (C4); nothing at all when there is no history or no match.
+private struct BecauseYouWatchedRows: View {
+    @ObservedObject var index: CatalogueIndexStore
+    @ObservedObject var catalogue: CatalogueStore
+    @ObservedObject var library: Library
+    let focusedCard: FocusState<String?>.Binding
+    @EnvironmentObject private var history: WatchHistory
+    @StateObject private var memo = BecauseYouWatchedMemo()
+    var body: some View {
+        ForEach(memo.rows(records: history.records, index: index)) { row in
+            HomeShowRow(row: row, catalogue: catalogue, library: library, focusedCard: focusedCard)
+        }
+    }
+}
 private struct ClassicDiscoveryHome: View {
     @ObservedObject var catalogue: CatalogueStore
+    @ObservedObject var index: CatalogueIndexStore
     @ObservedObject var library: Library
     @ObservedObject var state: HomeState
     @Environment(\.scenePhase) private var phase
@@ -586,18 +627,10 @@ private struct ClassicDiscoveryHome: View {
                         .padding(.bottom, 30)
                     }
                     ContinueWatchingRow(catalogue: catalogue, library: library)
-                    ForEach(feed.rows) { row in
-                        VStack(alignment: .leading, spacing: 18) {
-                            Text(row.title).font(.title2).bold()
-                            ScrollView(.horizontal) {
-                                LazyHStack(spacing: 28) {
-                                    ForEach(row.shows) { show in
-                                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { HomeProgrammeCard(show: show, poster: row.usesPosters).frame(width: row.usesPosters ? 260 : 360) }.buttonStyle(ProgrammeCardStyle()).accessibilityLabel(show.title).focused($focusedCard, equals: "\(row.id):\(show.id)").programmeMenu(show, library: library)
-                                    }
-                                }.padding(.vertical, 30).padding(.horizontal, 24)
-                            }.scrollClipDisabled().padding(.horizontal, -24)
-                        }
-                    }
+                    // "Because you watched …" rows go after BBC's first two rows.
+                    ForEach(feed.rows.prefix(2)) { row in HomeShowRow(row: row, catalogue: catalogue, library: library, focusedCard: $focusedCard) }
+                    BecauseYouWatchedRows(index: index, catalogue: catalogue, library: library, focusedCard: $focusedCard)
+                    ForEach(feed.rows.dropFirst(2)) { row in HomeShowRow(row: row, catalogue: catalogue, library: library, focusedCard: $focusedCard) }
                 } else if catalogue.loading { ProgressView("Getting the latest programmes…") }
                 else { Button("Retry homepage") { Task { await catalogue.refreshHome(force: true) } } }
             }.padding(.horizontal, 64).padding(.vertical, 26)
@@ -723,37 +756,86 @@ private struct CategoryTile: View {
         }
     }
 }
+/// BBC sub-genres that have their own category listing, checked against ibl.api.bbc.co.uk (Dec 2026). Others seen
+/// on programmes (soaps, politics, childrens-*) return 404 as listings, so they aren't offered.
+enum CategorySubGenres {
+    struct SubGenre: Identifiable, Hashable { let id: String; let title: String }
+    static func of(_ category: String?) -> [SubGenre] {
+        switch category {
+        case "drama-and-soaps":
+            [.init(id: "drama-crime", title: "Crime Drama"), .init(id: "drama-classic-and-period", title: "Classic & Period Drama"),
+             .init(id: "drama-sci-fi-and-fantasy", title: "Sci-Fi & Fantasy Drama")]
+        case "comedy":
+            [.init(id: "comedy-sitcoms", title: "Sitcoms"), .init(id: "comedy-stand-up", title: "Stand-Up Comedy"),
+             .init(id: "comedy-panel-shows", title: "Comedy Panel Shows")]
+        case "documentaries":
+            [.init(id: "documentaries-history", title: "History"), .init(id: "documentaries-science-and-nature", title: "Science & Nature"),
+             .init(id: "documentaries-arts", title: "Arts"), .init(id: "documentaries-life-stories", title: "Life Stories"),
+             .init(id: "documentaries-crime-and-justice", title: "Crime & Justice"), .init(id: "documentaries-music", title: "Music")]
+        default: []
+        }
+    }
+}
 struct ProgrammePage: View {
     let title: String
     let category: String?
     let letter: String?
     @ObservedObject var catalogue: CatalogueStore
     @ObservedObject var library: Library
-    @StateObject private var page = ContinuousCatalogueStore()
+    /// Category pages only: "A–Z" (BBC's default order) or "Recently added" (newest on iPlayer first).
+    @State private var sort = "A–Z"
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(title).font(.system(size: 48, weight: .bold))
-                    Spacer()
-                    if page.count > 0 {Text("\(page.count) programmes").font(.callout).foregroundStyle(.secondary)}
-                }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 330), spacing: 28)], spacing: 30) {
-                    ForEach(Array(page.shows.enumerated()), id: \.element.id) { position, show in
-                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
-                            .task {if position >= page.shows.count-6 {await page.next(category:category,letter:letter)}}
+                Text(title).font(.system(size: 48, weight: .bold))
+                if category != nil {
+                    BeebNavigationSegments(title: "Sort by", options: ["A–Z", "Recently added"], selection: $sort)
+                        .frame(width: 620)
+                    let subGenres = CategorySubGenres.of(category)
+                    if !subGenres.isEmpty {
+                        ScrollView(.horizontal) {
+                            HStack(spacing: 18) {
+                                ForEach(subGenres) { sub in
+                                    NavigationLink { ProgrammePage(title: sub.title, category: sub.id, letter: nil, catalogue: catalogue, library: library) } label: {
+                                        Text(sub.title).font(.system(size: 24, weight: .semibold)).padding(.horizontal, 8)
+                                    }.buttonStyle(.bordered).buttonBorderShape(.capsule).rememberSidebarFocus()
+                                }
+                            }.padding(.vertical, 12).padding(.horizontal, 8)
+                        }.scrollClipDisabled().focusSection()
                     }
                 }
-                if page.loading {ProgressView()}
-                if let error = page.error {
-                    Text(error).font(.callout).foregroundStyle(.orange)
-                    Button("Retry") {Task {await page.next(category:category,letter:letter)}}
-                }
+                // A new list per sort order, so a sort change never mixes pages of the two orders.
+                ProgrammePageGrid(category: category, letter: letter, sort: category == nil ? nil : (sort == "Recently added" ? "recent" : "title"),
+                                  catalogue: catalogue, library: library).id(sort)
             }.padding(60)
         }.beebPageBackground()
-        .task {await page.next(category:category,letter:letter)}
         .onExitCommand { dismiss() }
+    }
+}
+private struct ProgrammePageGrid: View {
+    let category: String?
+    let letter: String?
+    let sort: String?
+    @ObservedObject var catalogue: CatalogueStore
+    @ObservedObject var library: Library
+    @StateObject private var page = ContinuousCatalogueStore()
+    var body: some View {
+        VStack(alignment: .leading, spacing: 28) {
+            if page.count > 0 { Text("\(page.count) programmes").font(.callout).foregroundStyle(.secondary) }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: CardMetrics.row), spacing: 28)], spacing: 30) {
+                ForEach(Array(page.shows.enumerated()), id: \.element.id) { position, show in
+                    NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
+                        .task {if position >= page.shows.count-6 {await page.next(category:category,letter:letter,sort:sort)}}
+                }
+            }
+            if page.loading {ProgressView()}
+            if let error = page.error {
+                Text(error).font(.callout).foregroundStyle(.orange)
+                Button("Retry") {Task {await page.next(category:category,letter:letter,sort:sort)}}
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+        .task {await page.next(category:category,letter:letter,sort:sort)}
     }
 }
 /// Give the image a finite proposal before scaledToFill; intrinsic artwork sizes
@@ -801,6 +883,7 @@ private struct HomeProgrammeCard: View {
                 if let image = phase.image { image.resizable().scaledToFill() }
                 else { ZStack { Color(white: 0.12); Text(show.title).font(.title3).multilineTextAlignment(.center).padding(24) } }
             }.frame(width: 260, height: 390).clipped().cornerRadius(12)
+                .overlay(alignment: .topLeading) { if let label = show.editorialLabel { CardBadge(text: label, background: .pink).padding(10) } }
                 .accessibilityLabel(show.title)
         } else { ShowCard(show: show) }
     }
@@ -810,10 +893,13 @@ struct ShowCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ProgrammeThumbnail(url: show.image, uhd: show.uhdListed == true, hdr: show.hdrListed == true)
-            Text(show.title).font(.system(size: 26, weight: .semibold)).lineLimit(2)
+                .overlay(alignment: .topLeading) { if let label = show.editorialLabel { CardBadge(text: label, background: .pink).padding(10) } }
+            Text(show.title).cardTitle().lineLimit(2)
                 .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64, alignment: .topLeading)
-
-        }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            if let detail = show.cardDetail {
+                Text(detail).cardDetail().foregroundStyle(.secondary).lineLimit(1)
+            }
+        }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 @MainActor final class ShowState: ObservableObject {
@@ -961,7 +1047,7 @@ struct CatalogueShowView: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).focusSection()
                 }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 380), spacing: 36)], spacing: 30) {  // 4 columns (3 in sidebar layout)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: CardMetrics.row), spacing: 36)], spacing: 30) {  // 4 columns (3 in sidebar layout)
                     ForEach(visibleEpisodes) { episode in
                         Button { state.playOnOpen = false; state.selection = episode.programme } label: { ProgrammeCard(programme: episode.programme, progress: history.progress(for: episode.id)) }.buttonStyle(ProgrammeCardStyle()).focused($focusedEpisode, equals: episode.id)
                             .onPlayPauseCommand { state.playOnOpen = true; state.selection = episode.programme }   // Play/Pause plays
@@ -1032,7 +1118,7 @@ struct SavedProgrammes: View {
                 Label("Saved programmes", systemImage: "bookmark.fill").font(.largeTitle).bold()
                 if let warning = library.migrationWarning { Text(warning).foregroundStyle(.orange).font(.callout) }
                 if library.saved.isEmpty { Text("Save a programme to follow all of its series and episodes here.").foregroundStyle(.secondary) }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 330))], spacing: 30) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: CardMetrics.row), spacing: 28)], spacing: 30) {
                     ForEach(library.saved) { show in
                         NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
                     }
@@ -1118,7 +1204,7 @@ struct LiveView: View {
                             Button { play(channel) } label: { OnNowCard(channel: channel) }
                                 .buttonStyle(ProgrammeCardStyle()).disabled(playback.loading)
                             ForEach((guide?.featured ?? []).filter { !hide || ($0.programme.guidance ?? "").isEmpty }) { episode in
-                                Button { detail = episode.programme } label: { GuideCard(programme: episode.programme, width: 560) }
+                                Button { detail = episode.programme } label: { GuideCard(programme: episode.programme, width: CardMetrics.row) }
                                     .buttonStyle(ProgrammeCardStyle())
                             }
                         }.padding(.vertical, 24).padding(.horizontal, 8)
@@ -1132,7 +1218,7 @@ struct LiveView: View {
                                 ScrollView(.horizontal) {
                                     LazyHStack(alignment: .top, spacing: 36) {
                                         ForEach(episodes) { episode in
-                                            Button { detail = episode.programme } label: { GuideCard(programme: episode.programme, width: 440) }
+                                            Button { detail = episode.programme } label: { GuideCard(programme: episode.programme, width: CardMetrics.row) }
                                                 .buttonStyle(ProgrammeCardStyle())
                                         }
                                     }.padding(.vertical, 20).padding(.horizontal, 8)
@@ -1221,7 +1307,6 @@ struct SettingsView: View {
     @AppStorage("display4KUHDCategory") private var display4KUHDCategory = true
     @AppStorage("offerLiveFromStart") private var offerLiveFromStart = false
     @AppStorage("autoplayNextEpisode") private var autoplayNextEpisode = true
-    @AppStorage("preferHDFasterStart") private var preferHDFasterStart = true
     @AppStorage("homescreenLayout") private var homescreenLayout = "Modern"
     @AppStorage("modernNavigation") private var modernNavigation = "Sidebar"
     @AppStorage("bbcOneRegion") private var bbcOne = "bbc_one_london"
@@ -1335,9 +1420,6 @@ struct SettingsView: View {
                 Toggle("Display 4K UHD category", isOn: $display4KUHDCategory)
                     .accessibilityIdentifier("Display4KUHDCategoryToggle").rememberSidebarFocus()
                 Text("Playback automatically selects the best available quality, including 4K HDR when available. Live channel quality adapts to the stream BBC supplies.").foregroundStyle(.secondary)
-                Toggle("Prefer HD (faster start)", isOn: $preferHDFasterStart)
-                Text("When on, 4K is tried only for programmes BBC lists in 4K, so everything else starts sooner. Turn off to try 4K first for every programme (slower to start).")
-                    .font(.system(size: 22)).foregroundStyle(.secondary)
                 NavigationLink {
                     FavouriteChannelsView(channels: LiveShelfChannel.defaults)
                 } label: {
@@ -1633,7 +1715,7 @@ struct KidsHomeView: View {
                         ScrollView(.horizontal) {
                             LazyHStack(alignment: .top, spacing: 36) {
                                 ForEach(row.episodes) { episode in
-                                    Button { detail = episode.programme } label: { GuideCard(programme: episode.programme, width: 400) }
+                                    Button { detail = episode.programme } label: { GuideCard(programme: episode.programme, width: CardMetrics.row) }
                                         .buttonStyle(ProgrammeCardStyle())
                                 }
                             }.padding(.vertical, 24).padding(.horizontal, 8)
@@ -1647,7 +1729,7 @@ struct KidsHomeView: View {
                             LazyHStack(spacing: 36) {
                                 ForEach(row.shows) { show in
                                     NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: {
-                                        ShowCard(show: show).frame(width: 400)
+                                        ShowCard(show: show).frame(width: CardMetrics.row)
                                     }.buttonStyle(ProgrammeCardStyle()).programmeMenu(show, library: library)
                                 }
                             }.padding(.vertical, 24).padding(.horizontal, 8)
@@ -1763,23 +1845,18 @@ struct OnNowCard: View {
         VStack(alignment: .leading, spacing: 6) {
             ProgrammeThumbnail(url: channel.current?.image, uhd: false)
                 .overlay(alignment: .topLeading) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "dot.radiowaves.left.and.right")
-                        Text("ON NOW")
-                    }.font(.system(size: 22, weight: .heavy)).foregroundStyle(Color(red: 0.2, green: 0.85, blue: 0.75))
-                        .padding(.horizontal, 12).padding(.vertical, 6).background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
-                        .padding(12)
+                    CardBadge(text: "ON NOW", systemImage: "dot.radiowaves.left.and.right", foreground: Color(red: 0.2, green: 0.85, blue: 0.75)).padding(10)
                 }
                 .overlay(alignment: .bottom) { LiveProgressLine(programme: channel.current) }
                 .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
-            Text(channel.current?.title ?? channel.title).font(.system(size: 28, weight: .semibold)).lineLimit(1).padding(.top, 8)
+            Text(channel.current?.title ?? channel.title).cardTitle().lineLimit(1).padding(.top, 8)
             Text(channel.current.map { "Live until " + $0.end.formatted(date: .omitted, time: .shortened) } ?? "Watch live")
-                .font(.system(size: 21)).foregroundStyle(.secondary).lineLimit(1)
+                .cardDetail().foregroundStyle(.secondary).lineLimit(1)
             if let next = channel.next, let start = next.start {
                 Text("Next: \(next.title) at \(start.formatted(date: .omitted, time: .shortened))")
-                    .font(.system(size: 21)).foregroundStyle(.secondary).lineLimit(1)
+                    .cardDetail().foregroundStyle(.secondary).lineLimit(1)
             }
-        }.padding(14).frame(width: 640, alignment: .leading)
+        }.padding(14).frame(width: CardMetrics.hero, alignment: .leading)
     }
 }
 /// Programme card in the guide rows: the programme's name (as the official app does), subtitle underneath.
@@ -1791,9 +1868,9 @@ struct GuideCard: View {
         VStack(alignment: .leading, spacing: 6) {
             ProgrammeThumbnail(url: programme.image, uhd: programme.uhdListed == true, hdr: programme.hdrListed == true)
                 .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
-            Text(programme.showTitle ?? programme.title).font(.system(size: 26, weight: .semibold)).lineLimit(1)
+            Text(programme.showTitle ?? programme.title).cardTitle().lineLimit(1)
                 .foregroundStyle(focused ? Color.white : Color.white.opacity(0.8)).padding(.top, 8)
-            Text(programme.episodeSubtitle ?? " ").font(.system(size: 21)).foregroundStyle(.secondary).lineLimit(1)
+            Text(programme.episodeSubtitle ?? " ").cardDetail().foregroundStyle(.secondary).lineLimit(1)
         }.padding(14).frame(width: width, alignment: .leading)
     }
 }
