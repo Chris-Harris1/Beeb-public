@@ -395,9 +395,15 @@ import CoreMedia
             var origin: UInt64 = 0
             if !media.contains("#EXT-X-MAP:") {
                 guard let segment = media.components(separatedBy: .newlines).first(where: { !$0.isEmpty && !$0.hasPrefix("#") }),
-                      let url = HLSSubtitles.resolve(segment, base: mediaBase),
-                      let pts = HLSSubtitles.firstVideoPTS(try await BBCService().fetch(url)) else { return source.url }
-                origin = pts
+                      let url = HLSSubtitles.resolve(segment, base: mediaBase) else { return source.url }
+                // The first PES timestamp is in the first few packets: fetch only the first 128 KB of the
+                // segment, and the whole segment only if that didn't contain one.
+                let head = try? await BBCService().fetchPrefix(url, bytes: 131_072)
+                if let head, let pts = HLSSubtitles.firstVideoPTS(head) { origin = pts }
+                else {
+                    guard let pts = HLSSubtitles.firstVideoPTS(try await BBCService().fetch(url)) else { return source.url }
+                    origin = pts
+                }
             }
             let assets = try HLSSubtitles.assets(cues: cues, duration: HLSSubtitles.duration(media), master: master, base: source.url, mpegTimestamp: origin)
             try Task.checkCancellation()

@@ -104,6 +104,18 @@ struct BBCService {
         }
         return data
     }
+    /// The first `bytes` bytes of a resource (HTTP Range); servers that ignore Range return the whole body.
+    func fetchPrefix(_ url: URL, bytes: Int) async throws -> Data {
+        try Task.checkCancellation()
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        req.setValue("bytes=0-\(bytes - 1)", forHTTPHeaderField: "Range")
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw BBCError.message("The service did not return the start of the segment.")
+        }
+        return data
+    }
     static func episodeMetadata(_ data: Data, id: String) throws -> [String: Any] {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let episode = (root["episodes"] as? [[String: Any]])?.first(where: { $0["id"] as? String == id }) else {
