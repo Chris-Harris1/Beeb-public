@@ -616,19 +616,32 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
                 guard !Task.isCancelled else { return }
                 self?.setDisplayCriteria(declared)
             }
-            // 2. Then the video track's real frame rate once frames arrive, in case the playlist didn't state it.
-            //    Setting criteria the display already matches doesn't switch it again.
+            // 2. Then the video track's real frame rate, in case the playlist didn't state it (Beeb often plays a
+            //    single-variant media playlist, which carries no FRAME-RATE). Early readings are meaningless (e.g.
+            //    10 fps while the first frames arrive), so wait for two agreeing, plausible readings and snap to a
+            //    standard rate. Setting criteria the display already matches doesn't switch it again.
+            var previous: Float = 0
             for _ in 0..<60 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled, let self else { return }
                 guard let video = item.tracks.first(where: { $0.assetTrack?.mediaType == .video }),
-                      video.currentVideoFrameRate > 0, let track = video.assetTrack else { continue }
+                      let track = video.assetTrack else { continue }
+                let rate = video.currentVideoFrameRate
+                defer { previous = rate }
+                guard (20...65).contains(rate), abs(rate - previous) < 0.5, let snapped = Self.standardFrameRate(rate) else { continue }
                 if let format = try? await track.load(.formatDescriptions).first, !Task.isCancelled {
-                    self.setDisplayCriteria(AVDisplayCriteria(refreshRate: video.currentVideoFrameRate, formatDescription: format))
+                    self.setDisplayCriteria(AVDisplayCriteria(refreshRate: snapped, formatDescription: format))
                 }
                 return
             }
         }
+    }
+
+    /// Nearest broadcast/film frame rate, or nil if the measurement isn't close to any of them.
+    static func standardFrameRate(_ measured: Float) -> Float? {
+        let rates: [Float] = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60]
+        guard let best = rates.min(by: { abs($0 - measured) < abs($1 - measured) }), abs(best - measured) < 1.0 else { return nil }
+        return best
     }
 
     private func setDisplayCriteria(_ criteria: AVDisplayCriteria) {
