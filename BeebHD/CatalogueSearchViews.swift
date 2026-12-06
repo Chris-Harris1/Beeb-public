@@ -99,23 +99,14 @@ struct CatalogueSearchView: View {
                     else if results.isEmpty { Text("No results.") }
                 } else {
                     // Empty search: recent searches and what's popular.
-                    if !recent.isEmpty || !recentShows.isEmpty {
+                    if !recentShows.isEmpty {
                         Text("Recent searches").font(.title3).bold()
-                        // Programmes opened from Search, as tiles (hidden until there is one).
-                        if !recentShows.isEmpty {
-                            ScrollView(.horizontal) {
-                                LazyHStack(spacing: 28) {
-                                    ForEach(recentShows) { show in
-                                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show).frame(width: 380) }
-                                            .buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
-                                    }
-                                }.padding(.vertical, 20).padding(.horizontal, 8)
-                            }.scrollClipDisabled().focusSection()
-                        }
+                        // One tile per recent search (the programme opened, or the search's top match), then Clear.
                         ScrollView(.horizontal) {
-                            HStack(spacing: 20) {
-                                ForEach(recent, id: \.self) { term in
-                                    Button(term) { query = term }.rememberSidebarFocus()
+                            LazyHStack(spacing: 28) {
+                                ForEach(recentShows) { show in
+                                    NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show).frame(width: 380) }
+                                        .buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
                                 }
                                 Button("Clear", systemImage: "xmark") {
                                     RecentSearches.clear(); RecentSearchShows.clear(); recent = []; recentShows = []
