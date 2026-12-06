@@ -817,6 +817,9 @@ struct CatalogueShowView: View {
     @StateObject private var bookmarkFocus = BookmarkFocusDestination()
     @State private var episodeColumns = 5
     @FocusState private var focusedEpisode: String?
+    @FocusState private var playButtonFocused: Bool
+    /// Set once the viewer pages, sorts or picks a series: from then on focus follows the grid.
+    @State private var gridFocusRequested = false
     @EnvironmentObject private var history: WatchHistory
     /// What the big button should open: resume the part-watched episode, the next one after a finished one,
     /// or the first episode of the oldest series.
@@ -857,7 +860,7 @@ struct CatalogueShowView: View {
                     HStack(spacing: 28) {
                         Button { state.selection = target.programme } label: {
                             HStack(spacing: 14) { Image(systemName: "play.fill"); Text(target.label) }
-                        }.buttonStyle(PrimaryPlayButtonStyle())
+                        }.buttonStyle(PrimaryPlayButtonStyle()).focused($playButtonFocused)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(target.label == "Resume" ? "Continue" : target.label).font(.system(size: 22)).foregroundStyle(.secondary)
                             Text(target.subtitle).font(.system(size: 30, weight: .semibold)).lineLimit(1)
@@ -870,7 +873,7 @@ struct CatalogueShowView: View {
                     ScrollView(.horizontal) {
                         HStack(spacing: 20) {
                             ForEach(orderedSeries) { series in
-                                Button(series.title) { state.seriesID = series.id; state.episodePage = 1 }
+                                Button(series.title) { state.seriesID = series.id; state.episodePage = 1; gridFocusRequested = true }
                                     .buttonStyle(SeriesTabStyle(selected: (state.seriesID.isEmpty ? orderedSeries.last?.id : state.seriesID) == series.id))
                             }
                         }.padding(.vertical, 30).padding(.horizontal, 24)
@@ -880,12 +883,12 @@ struct CatalogueShowView: View {
                     let per = Self.episodesPerPage
                     HStack(spacing: 24) {
                         Button(state.newestFirst ? "Newest first" : "Oldest first", systemImage: "arrow.up.arrow.down") {
-                            state.newestFirst.toggle(); state.episodePage = 1
+                            state.newestFirst.toggle(); state.episodePage = 1; gridFocusRequested = true
                         }
                         if selectedEpisodes.count > per {
-                            Button("Previous episodes") { state.episodePage -= 1 }.disabled(state.episodePage <= 1)
+                            Button("Previous episodes") { state.episodePage -= 1; gridFocusRequested = true }.disabled(state.episodePage <= 1)
                             Text("Episodes \((state.episodePage - 1) * per + 1)–\(min(state.episodePage * per, selectedEpisodes.count)) of \(selectedEpisodes.count)")
-                            Button("More episodes") { state.episodePage += 1 }.disabled(state.episodePage * per >= selectedEpisodes.count)
+                            Button("More episodes") { state.episodePage += 1; gridFocusRequested = true }.disabled(state.episodePage * per >= selectedEpisodes.count)
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).focusSection()
                 }
@@ -908,9 +911,9 @@ struct CatalogueShowView: View {
                 if selectedEpisodes.count > Self.episodesPerPage {   // pager at the bottom too
                     let per = Self.episodesPerPage
                     HStack(spacing: 24) {
-                        Button("Previous episodes") { state.episodePage -= 1 }.disabled(state.episodePage <= 1)
+                        Button("Previous episodes") { state.episodePage -= 1; gridFocusRequested = true }.disabled(state.episodePage <= 1)
                         Text("Episodes \((state.episodePage - 1) * per + 1)–\(min(state.episodePage * per, selectedEpisodes.count)) of \(selectedEpisodes.count)")
-                        Button("More episodes") { state.episodePage += 1 }.disabled(state.episodePage * per >= selectedEpisodes.count)
+                        Button("More episodes") { state.episodePage += 1; gridFocusRequested = true }.disabled(state.episodePage * per >= selectedEpisodes.count)
                     }.padding(.top, 20)
                 }
             }.padding(60)
@@ -924,11 +927,13 @@ struct CatalogueShowView: View {
                     state.seriesID = orderedSeries.last(where: { $0.episodes.contains { $0.programme.uhdListed == true } })?.id ?? ""
                 }
             } catch { if !Task.isCancelled && state.show == nil { state.error = error.localizedDescription } }
-        }.defaultFocus($focusedEpisode, visibleEpisodes.first?.id)
+        }.defaultFocus($focusedEpisode, watchTarget == nil ? visibleEpisodes.first?.id : nil)
         .task(id: visibleEpisodes.first?.id) {
             guard let first = visibleEpisodes.first?.id else { return }
             do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
-            focusedEpisode = first
+            // Land on the primary action (Start watching / Resume), as the Apple TV app and Netflix do; after
+            // paging, sorting or choosing a series, land on the first episode shown.
+            if watchTarget != nil && !gridFocusRequested { playButtonFocused = true } else { focusedEpisode = first }
         }.sheet(item: $state.selection) { DetailView(programme: $0, show: current, library: library) }
         .onExitCommand { dismiss() }
     }
