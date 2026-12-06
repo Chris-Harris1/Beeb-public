@@ -208,7 +208,14 @@ struct DetailView: View {
             if ProcessInfo.processInfo.environment["BEEB_UI_PREVIEW"] == "detail" { return }
             #endif
             if playImmediately, !playback.loading, !state.playing {
-                playback.start(programme, history: history, show: show) { state.playing = true }
+                // The player now opens as soon as playback starts; give this sheet a moment to finish appearing
+                // first (presenting over a sheet mid-transition can fail). Not if it was closed or failed meanwhile.
+                playback.start(programme, history: history, show: show) {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        if playback.loading || playback.player.currentItem != nil { state.playing = true }
+                    }
+                }
             }
             state.fresh = try? await PlaybackExtrasAPI().programme(programme.id)
         }
