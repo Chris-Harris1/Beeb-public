@@ -48,6 +48,23 @@ enum RecentSearches {
     static func clear() { UserDefaults.standard.removeObject(forKey: key) }
 }
 
+/// Programmes opened from Search results, newest first, kept on this Apple TV only.
+enum RecentSearchShows {
+    private static let key = "BeebRecentSearchShows"
+    static func load() -> [CatalogueShow] {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
+        return (try? JSONDecoder().decode([CatalogueShow].self, from: data)) ?? []
+    }
+    static func add(_ show: CatalogueShow) {
+        var entry = show
+        entry.episodes = []   // the tile only needs id, title and artwork; the page loads episodes on open
+        var list = load().filter { $0.id != show.id }
+        list.insert(entry, at: 0)
+        if let data = try? JSONEncoder().encode(Array(list.prefix(10))) { UserDefaults.standard.set(data, forKey: key) }
+    }
+    static func clear() { UserDefaults.standard.removeObject(forKey: key) }
+}
+
 struct CatalogueSearchView: View {
     @ObservedObject var index: CatalogueIndexStore
     @ObservedObject var catalogue: CatalogueStore
@@ -59,6 +76,7 @@ struct CatalogueSearchView: View {
     @State private var results: [CatalogueShow] = []
     @State private var searching = false
     @State private var recent: [String] = RecentSearches.load()
+    @State private var recentShows: [CatalogueShow] = RecentSearchShows.load()
     private var popular: HomeRow? {
         let rows = catalogue.home?.rows ?? []
         return rows.first { $0.title.localizedCaseInsensitiveContains("popular") } ?? rows.first
@@ -71,21 +89,37 @@ struct CatalogueSearchView: View {
                     // The index is local, so one lazy grid instead of 30-at-a-time pages.
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 330), spacing: 28)], spacing: 30) {
                         ForEach(results) { show in
-                            NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
+                            NavigationLink {
+                                CatalogueShowView(show: show, catalogue: catalogue, library: library)
+                                    .onAppear { RecentSearchShows.add(show) }
+                            } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
                         }
                     }
                     if searching { ProgressView("Searching…") }
                     else if results.isEmpty { Text("No results.") }
                 } else {
                     // Empty search: recent searches and what's popular.
-                    if !recent.isEmpty {
+                    if !recent.isEmpty || !recentShows.isEmpty {
                         Text("Recent searches").font(.title3).bold()
+                        // Programmes opened from Search, as tiles (hidden until there is one).
+                        if !recentShows.isEmpty {
+                            ScrollView(.horizontal) {
+                                LazyHStack(spacing: 28) {
+                                    ForEach(recentShows) { show in
+                                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show).frame(width: 380) }
+                                            .buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
+                                    }
+                                }.padding(.vertical, 20).padding(.horizontal, 8)
+                            }.scrollClipDisabled().focusSection()
+                        }
                         ScrollView(.horizontal) {
                             HStack(spacing: 20) {
                                 ForEach(recent, id: \.self) { term in
                                     Button(term) { query = term }.rememberSidebarFocus()
                                 }
-                                Button("Clear", systemImage: "xmark") { RecentSearches.clear(); recent = [] }.rememberSidebarFocus()
+                                Button("Clear", systemImage: "xmark") {
+                                    RecentSearches.clear(); RecentSearchShows.clear(); recent = []; recentShows = []
+                                }.rememberSidebarFocus()
                             }.padding(.vertical, 20).padding(.horizontal, 8)
                         }.scrollClipDisabled().focusSection()
                     }
@@ -105,9 +139,10 @@ struct CatalogueSearchView: View {
         }
         .searchable(text: $query, prompt: "Search")
         .onChange(of: query) { _, value in Self.lastQuery = value }
+        .onAppear { recentShows = RecentSearchShows.load() }   // back from a programme opened from the results
         .task(id: SearchRequest(query: query, revision: index.searchRevision)) {
             guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                results = []; searching = false; recent = RecentSearches.load(); return
+                results = []; searching = false; recent = RecentSearches.load(); recentShows = RecentSearchShows.load(); return
             }
             searching = true
             do {
