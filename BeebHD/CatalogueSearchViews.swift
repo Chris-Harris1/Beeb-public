@@ -139,10 +139,10 @@ struct CatalogueSearchView: View {
         }
         .searchable(text: $query, prompt: "Search")
         .onChange(of: query) { _, value in Self.lastQuery = value }
-        .onAppear { recentShows = RecentSearchShows.load() }   // back from a programme opened from the results
+        .onAppear { Task { await refreshRecent() } }   // back from a programme opened from the results
         .task(id: SearchRequest(query: query, revision: index.searchRevision)) {
             guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                results = []; searching = false; recent = RecentSearches.load(); recentShows = RecentSearchShows.load(); return
+                results = []; searching = false; await refreshRecent(); return
             }
             searching = true
             do {
@@ -161,6 +161,18 @@ struct CatalogueSearchView: View {
         #if DEBUG
         .onAppear { if let preview = ProcessInfo.processInfo.environment["BEEB_SEARCH_QUERY"] { query = preview } }
         #endif
+    }
+
+    /// Recent searches as tiles: programmes opened from Search first, then the top match of each typed search
+    /// that didn't open one (so older searches show a tile too).
+    private func refreshRecent() async {
+        recent = RecentSearches.load()
+        var shows = RecentSearchShows.load()
+        for term in recent where shows.count < 10 {
+            guard let top = try? await index.search(term).first else { continue }
+            if !shows.contains(where: { $0.id == top.id }) { shows.append(top) }
+        }
+        recentShows = shows
     }
 }
 #if DEBUG
