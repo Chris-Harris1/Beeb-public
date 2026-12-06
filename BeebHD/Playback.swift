@@ -644,26 +644,34 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
             } catch {
                 self?.diag("declared: none (\(error.localizedDescription.prefix(60)))")
             }
+            var previous: Float = 0
             for n in 0..<60 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled, let self else { return }
                 let tracks = item.tracks
                 let video = tracks.first(where: { $0.assetTrack?.mediaType == .video })
-                if n % 8 == 0 {
-                    self.diag("t\(n): status=\(item.status.rawValue) tracks=\(tracks.count) video=\(video != nil) assetTrack=\(video?.assetTrack != nil) fps=\(video?.currentVideoFrameRate ?? -1) size=\(Int(item.presentationSize.width))x\(Int(item.presentationSize.height))")
-                }
-                guard let video, video.currentVideoFrameRate > 0, let track = video.assetTrack else { continue }
+                let rate = video?.currentVideoFrameRate ?? -1
+                if n % 4 == 0 { self.diag("t\(n): status=\(item.status.rawValue) tracks=\(tracks.count) video=\(video != nil) fps=\(rate) size=\(Int(item.presentationSize.width))x\(Int(item.presentationSize.height))") }
+                defer { previous = rate }
+                guard let video, let track = video.assetTrack else { continue }
+                guard (20...65).contains(rate), abs(rate - previous) < 0.5, let snapped = Self.standardFrameRate(rate) else { continue }
                 do {
                     let formats = try await track.load(.formatDescriptions)
-                    self.diag("track: fps=\(video.currentVideoFrameRate) formats=\(formats.count)")
+                    self.diag("track: measured \(rate) fps (stable) -> \(snapped) Hz, formats=\(formats.count)")
                     if let format = formats.first, !Task.isCancelled {
-                        self.setDisplayCriteria(AVDisplayCriteria(refreshRate: video.currentVideoFrameRate, formatDescription: format))
+                        self.setDisplayCriteria(AVDisplayCriteria(refreshRate: snapped, formatDescription: format))
                     }
                 } catch { self.diag("track formats: error \(error.localizedDescription.prefix(60))") }
                 return
             }
             self?.diag("gave up waiting for a video frame rate")
         }
+    }
+
+    static func standardFrameRate(_ measured: Float) -> Float? {
+        let rates: [Float] = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60]
+        guard let best = rates.min(by: { abs($0 - measured) < abs($1 - measured) }), abs(best - measured) < 1.0 else { return nil }
+        return best
     }
 
     private func setDisplayCriteria(_ criteria: AVDisplayCriteria) {
