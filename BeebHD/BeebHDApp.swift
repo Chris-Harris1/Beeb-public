@@ -267,6 +267,15 @@ private struct PrimaryPlaySurface<Content: View>: View {
     }
 }
 
+extension View {
+    /// Long-press (hold Select) menu shared by programme cards: save or remove the programme.
+    func programmeMenu(_ show: CatalogueShow, library: Library) -> some View {
+        contextMenu {
+            Button(library.contains(show) ? "Remove from Saved" : "Save programme",
+                   systemImage: library.contains(show) ? "bookmark.slash" : "bookmark") { library.toggle(show) }
+        }
+    }
+}
 struct ProgrammeBookmarkButton: View {
     let show: CatalogueShow
     @ObservedObject var library: Library

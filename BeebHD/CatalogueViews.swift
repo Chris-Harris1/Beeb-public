@@ -446,7 +446,7 @@ struct DiscoveryHome<Header: View>: View {
                             ScrollView(.horizontal) {
                                 LazyHStack(spacing: 28) {
                                     ForEach(row.shows) { show in
-                                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { HomeProgrammeCard(show: show, poster: row.usesPosters).frame(width: row.usesPosters ? 260 : 360) }.buttonStyle(ProgrammeCardStyle()).accessibilityLabel(show.title).focused($focusedCard, equals: "\(row.id):\(show.id)")
+                                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { HomeProgrammeCard(show: show, poster: row.usesPosters).frame(width: row.usesPosters ? 260 : 360) }.buttonStyle(ProgrammeCardStyle()).accessibilityLabel(show.title).focused($focusedCard, equals: "\(row.id):\(show.id)").programmeMenu(show, library: library)
                                     }
                                 }.padding(.vertical, 30).padding(.horizontal, 24)
                             }.scrollClipDisabled().padding(.horizontal, -24)
@@ -584,7 +584,7 @@ private struct ClassicDiscoveryHome: View {
                             ScrollView(.horizontal) {
                                 LazyHStack(spacing: 28) {
                                     ForEach(row.shows) { show in
-                                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { HomeProgrammeCard(show: show, poster: row.usesPosters).frame(width: row.usesPosters ? 260 : 360) }.buttonStyle(ProgrammeCardStyle()).accessibilityLabel(show.title).focused($focusedCard, equals: "\(row.id):\(show.id)")
+                                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { HomeProgrammeCard(show: show, poster: row.usesPosters).frame(width: row.usesPosters ? 260 : 360) }.buttonStyle(ProgrammeCardStyle()).accessibilityLabel(show.title).focused($focusedCard, equals: "\(row.id):\(show.id)").programmeMenu(show, library: library)
                                     }
                                 }.padding(.vertical, 30).padding(.horizontal, 24)
                             }.scrollClipDisabled().padding(.horizontal, -24)
@@ -733,7 +733,7 @@ struct ProgrammePage: View {
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 330), spacing: 28)], spacing: 30) {
                     ForEach(Array(page.shows.enumerated()), id: \.element.id) { position, show in
-                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus()
+                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
                             .task {if position >= page.shows.count-6 {await page.next(category:category,letter:letter)}}
                     }
                 }
@@ -957,6 +957,15 @@ struct CatalogueShowView: View {
                     ForEach(visibleEpisodes) { episode in
                         Button { state.playOnOpen = false; state.selection = episode.programme } label: { ProgrammeCard(programme: episode.programme, progress: history.progress(for: episode.id)) }.buttonStyle(ProgrammeCardStyle()).focused($focusedEpisode, equals: episode.id)
                             .onPlayPauseCommand { state.playOnOpen = true; state.selection = episode.programme }   // Play/Pause plays
+                            .contextMenu {
+                                let watched = history.progress(for: episode.id)?.completed == true
+                                Button("Play", systemImage: "play.fill") { state.playOnOpen = true; state.selection = episode.programme }
+                                Button(watched ? "Mark unwatched" : "Mark watched", systemImage: watched ? "checkmark.circle.fill" : "checkmark.circle") {
+                                    history.setWatched(episode.id, !watched)
+                                }
+                                Button(library.contains(current) ? "Remove programme from Saved" : "Save programme",
+                                       systemImage: library.contains(current) ? "bookmark.slash" : "bookmark") { library.toggle(current) }
+                            }
                     }
                 }
                 .background {
@@ -1016,7 +1025,7 @@ struct SavedProgrammes: View {
                 if library.saved.isEmpty { Text("Save a programme to follow all of its series and episodes here.").foregroundStyle(.secondary) }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 330))], spacing: 30) {
                     ForEach(library.saved) { show in
-                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus()
+                        NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
                     }
                 }
             }.padding(60)
@@ -1628,7 +1637,7 @@ struct KidsHomeView: View {
                                 ForEach(row.shows) { show in
                                     NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: {
                                         ShowCard(show: show).frame(width: 400)
-                                    }.buttonStyle(ProgrammeCardStyle())
+                                    }.buttonStyle(ProgrammeCardStyle()).programmeMenu(show, library: library)
                                 }
                             }.padding(.vertical, 24).padding(.horizontal, 8)
                         }.scrollClipDisabled()

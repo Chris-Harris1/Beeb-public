@@ -71,7 +71,7 @@ struct CatalogueSearchView: View {
                     // The index is local, so one lazy grid instead of 30-at-a-time pages.
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 330), spacing: 28)], spacing: 30) {
                         ForEach(results) { show in
-                            NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus()
+                            NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
                         }
                     }
                     if searching { ProgressView("Searching…") }
@@ -95,7 +95,7 @@ struct CatalogueSearchView: View {
                             LazyHStack(spacing: 28) {
                                 ForEach(popular.shows) { show in
                                     NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show).frame(width: 380) }
-                                        .buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus()
+                                        .buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus().programmeMenu(show, library: library)
                                 }
                             }.padding(.vertical, 20).padding(.horizontal, 8)
                         }.scrollClipDisabled().focusSection()
