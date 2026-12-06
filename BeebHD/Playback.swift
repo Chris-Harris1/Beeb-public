@@ -80,6 +80,16 @@ import CoreMedia
     private let uhdAccess = UHDPlaybackAccess()
     private let extrasAPI: PlaybackExtrasAPI
     private let sourceResolver: ((Programme, PlaybackQuality) async throws -> PlaybackSource)?
+    /// What is playing, so playback can be rebuilt after tvOS tore down the local server while the app was away.
+    private enum PlaybackRequest {
+        case programme(Programme, require1080: Bool, quality: PlaybackQuality, history: WatchHistory?, show: CatalogueShow?)
+        case live(LiveChannel)
+        case additional(AdditionalLiveStream)
+    }
+    private var request: PlaybackRequest?
+    /// Set when the app goes to the background with a player open; one recovery is allowed per return.
+    private var recoveryArmed = false
+    private var foregroundedAt: Date?
     init(sourceResolver: ((Programme, PlaybackQuality) async throws -> PlaybackSource)? = nil, extrasAPI: PlaybackExtrasAPI = PlaybackExtrasAPI()) {
         #if DEBUG
         if sourceResolver == nil, ProcessInfo.processInfo.environment["BEEB_CONTINUE_INFO_TEST"] == "1",
@@ -92,9 +102,12 @@ import CoreMedia
         self.extrasAPI = extrasAPI
     }
     func start(_ programme: Programme, require1080: Bool = false, quality: PlaybackQuality = .automatic, history: WatchHistory? = nil, show: CatalogueShow? = nil, restart: Bool = false, ready: @escaping () -> Void) {
+        start(programme, require1080: require1080, quality: quality, history: history, show: show, resumeAt: restart ? 0 : nil, ready: ready)
+    }
+    private func start(_ programme: Programme, require1080: Bool, quality: PlaybackQuality, history: WatchHistory?, show: CatalogueShow?, resumeAt: Double?, ready: @escaping () -> Void) {
         let episode = show?.episodes.first { $0.id == programme.id } ?? CatalogueEpisode(programme: programme, subtitle: programme.episodeSubtitle ?? programme.title, duration: "", sliceID: "episodes", seriesTitle: "Episodes")
         let next = show.flatMap { EpisodeSequence.next(after: episode, in: $0) }
-        let context = history.map { PlaybackTracking(history: $0, episode: episode, show: show, next: next, resumePosition: restart ? 0 : $0.resumePosition(for: programme.id)) }
+        let context = history.map { PlaybackTracking(history: $0, episode: episode, show: show, next: next, resumePosition: resumeAt ?? $0.resumePosition(for: programme.id)) }
         begin(programme: programme, tracking: context, title: programme.showTitle ?? programme.title, subtitle: programme.episodeSubtitle ?? "", minimumHeight: quality == .uhd ? 2160 : (quality == .hd && require1080 ? 1080 : 0), ready: ready) {
             if let sourceResolver = self.sourceResolver { return try await sourceResolver(programme, quality) }
             if quality == .automatic {
@@ -110,6 +123,7 @@ import CoreMedia
             }
             return try await BBCService().source(for: programme, require1080: require1080)
         }
+        request = .programme(programme, require1080: require1080, quality: quality, history: history, show: show)
     }
     func startLive(_ selected: LiveChannel, fromStart: Bool = false, ready: @escaping () -> Void) {
         let channel = RegionalChannels.resolve(selected)
@@ -125,6 +139,7 @@ import CoreMedia
             #endif
             return try await DiscoveryAPI().liveSource(channel)
         }
+        request = .live(selected)
         liveProgrammeStart = programmeStart
         if wantsStart {
             let id = generation
@@ -183,6 +198,7 @@ import CoreMedia
                 return source
             } catch { uhd.stop(); throw error }
         }
+        request = .additional(stream)
         liveProgrammeStart = nil
     }
     /// Resolve first: an off-air event must not destroy the working channel.
@@ -215,6 +231,7 @@ import CoreMedia
                     self.liveUHD = uhd
                     return source
                 }
+                self.request = .additional(stream)
             } catch {
                 guard let self, !Task.isCancelled, self.generation == id else { return }
                 self.switchingAdditionalStream = false; self.additionalOperation = nil
@@ -314,7 +331,13 @@ import CoreMedia
                     let message = failure?.localizedDescription ?? "The stream could not continue. Close and retry."
                     Task { @MainActor [weak self] in
                         guard let self, self.generation == id else { return }
-                        self.checkpoint(); self.error = message; self.status = "Playback stopped."; self.player.pause()
+                        self.checkpoint()
+                        if self.recoverIfPossible(failure, item: item) { return }
+                        // AVPlayer sometimes carries on after a transient failure: only stop if it really has.
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        guard self.generation == id, self.player.currentItem === item else { return }
+                        if item.status != .failed, self.player.timeControlStatus == .playing { return }
+                        self.error = message; self.status = "Playback stopped."; self.player.pause()
                     }
                 }
                 player.replaceCurrentItem(with: item)
@@ -374,7 +397,10 @@ import CoreMedia
                         do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
                         seconds += 1
                         if seconds % 5 == 0 { checkpoint() }
-                        if item.status == .failed { error = item.error?.localizedDescription ?? "Playback failed. Close and retry."; player.pause(); return }
+                        if item.status == .failed {
+                            if recoverIfPossible(item.error, item: item) { return }
+                            error = item.error?.localizedDescription ?? "Playback failed. Close and retry."; player.pause(); return
+                        }
                         let size = item.presentationSize
                         if size.height > 0 {
                             let h = Int(size.height.rounded()), w = Int(size.width.rounded())
@@ -384,7 +410,11 @@ import CoreMedia
                         } else if seconds >= 40 { error = "No video arrived within 40 seconds. Close and retry."; player.pause(); return }
                     }
                 }
-            } catch { if !Task.isCancelled, generation == id { self.error = error.localizedDescription; status = "Unable to start playback."; starting = false } }
+            } catch {
+                guard !Task.isCancelled, generation == id else { return }
+                if recoverIfPossible(error, item: player.currentItem) { return }
+                self.error = error.localizedDescription; status = "Unable to start playback."; starting = false
+            }
         }
     }
     private func nativeSubtitleURL(for source: PlaybackSource) async -> URL {
@@ -485,7 +515,7 @@ import CoreMedia
         additionalOperation?.cancel(); additionalOperation = nil
         switchingAdditionalStream = false; additionalStreamError = nil
         liveUHD?.stop(); liveUHD = nil
-        checkpoint(); tracking = nil
+        checkpoint(); tracking = nil; request = nil
         extrasTasks.forEach { $0.cancel() }; extrasTasks = []
         if let clockObserver { player.removeTimeObserver(clockObserver) }; clockObserver = nil
         skipMarkers = []; activeSkip = nil
@@ -500,6 +530,114 @@ import CoreMedia
         PlaybackActivity.active = false
         isLive = false; infoProgramme = nil; infoArtwork = nil
         player.pause(); player.replaceCurrentItem(with: nil); loading = false; starting = false; qualityBadge = nil
+    }
+    // MARK: Returning from the background
+    // Subtitled, live-subtitled and UHD playback is served by a LocalHLSServer on 127.0.0.1. tvOS tears down the
+    // app's listening socket while it is suspended, so on return AVPlayer's next request fails ("Could not connect
+    // to the server."). Rebuild the same playback, at the same position, instead of showing that error.
+
+    func sceneEnteredBackground() {
+        foregroundedAt = nil   // never rebuild (and start playing) while the app is away
+        if request != nil { recoveryArmed = true }
+    }
+    func sceneBecameActive() {
+        guard recoveryArmed, request != nil else { return }
+        foregroundedAt = Date()
+        let item = player.currentItem
+        if error != nil || item?.status == .failed {
+            _ = recoverIfPossible(item?.error, item: item)
+            return
+        }
+        guard let item, let url = (item.asset as? AVURLAsset)?.url, Self.isLoopback(url) else { return }
+        let id = generation
+        Task { [weak self] in
+            let alive = await Self.serverResponds(url)
+            guard let self, !alive, self.generation == id, self.recoveryArmed else { return }
+            self.recover()
+        }
+    }
+    /// Recover (once per return to the foreground) from a failure caused by the app having been suspended.
+    private func recoverIfPossible(_ failure: Error?, item: AVPlayerItem?) -> Bool {
+        guard recoveryArmed, request != nil, let foregroundedAt else { return false }
+        let loopback = (item?.asset as? AVURLAsset).map { Self.isLoopback($0.url) } ?? false
+        let connection = Self.isConnectionFailure(failure) || Self.isConnectionFailure(log: item?.errorLog())
+        let recent = Date().timeIntervalSince(foregroundedAt) < 120
+        guard (loopback && (connection || recent)) || (connection && recent) else { return false }
+        recover()
+        return true
+    }
+    private enum SubtitleChoice { case off, on(String?) }
+    private func recover() {
+        guard let request else { return }
+        recoveryArmed = false
+        let item = player.currentItem
+        let time = player.currentTime().seconds
+        let position = time.isFinite && time > 1 ? time : nil
+        checkpoint()
+        // Show the loading screen at once, not the error.
+        error = nil; starting = true; status = "Reconnecting…"
+        let id = generation
+        Task { [weak self] in
+            var choice: SubtitleChoice?
+            if let item, let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) {
+                let option = item.currentMediaSelection.selectedMediaOption(in: group)
+                choice = option.map { .on($0.extendedLanguageTag) } ?? .off
+            }
+            guard let self, self.generation == id else { return }
+            switch request {
+            case let .programme(programme, require1080, quality, history, show):
+                self.start(programme, require1080: require1080, quality: quality, history: history, show: show, resumeAt: position, ready: {})
+            case let .live(channel):
+                self.startLive(channel, ready: {})
+            case let .additional(stream):
+                self.startAdditional(stream, ready: {})
+            }
+            if let choice { await self.restore(choice, generation: self.generation) }
+        }
+    }
+    /// Re-apply the subtitle on/off choice to the rebuilt item once it is ready.
+    private func restore(_ choice: SubtitleChoice, generation id: UUID) async {
+        for _ in 0..<900 {
+            guard generation == id else { return }
+            if let item = player.currentItem {
+                if item.status == .failed { return }
+                if item.status == .readyToPlay {
+                    guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible), generation == id else { return }
+                    switch choice {
+                    case .off: item.select(nil, in: group)
+                    case .on(let tag):
+                        let options = group.options.filter { !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) }
+                        if let option = options.first(where: { $0.extendedLanguageTag == tag }) ?? options.first { item.select(option, in: group) }
+                    }
+                    return
+                }
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+    private static func isLoopback(_ url: URL) -> Bool { url.host == "127.0.0.1" || url.host == "localhost" }
+    /// Whether the local server still answers (any HTTP response counts; a slow answer is not proof it is gone).
+    private static func serverResponds(_ url: URL) async -> Bool {
+        var request = URLRequest(url: url); request.httpMethod = "HEAD"; request.timeoutInterval = 3
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        do { _ = try await session.data(for: request); return true }
+        catch { return (error as? URLError)?.code == .timedOut }
+    }
+    private static let connectionCodes: Set<Int> = [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet, NSURLErrorTimedOut, NSURLErrorCannotFindHost]
+    private static func isConnectionFailure(_ error: Error?) -> Bool {
+        var current = error.map { $0 as NSError }
+        for _ in 0..<6 {
+            guard let failure = current else { return false }
+            if failure.domain == NSURLErrorDomain, connectionCodes.contains(failure.code) { return true }
+            if failure.domain == NSPOSIXErrorDomain, [ECONNREFUSED, ECONNRESET, ECONNABORTED, ENOTCONN].contains(Int32(failure.code)) { return true }
+            current = failure.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+    private static func isConnectionFailure(log: AVPlayerItemErrorLog?) -> Bool {
+        guard let event = log?.events.last else { return false }
+        return event.errorDomain == NSURLErrorDomain && connectionCodes.contains(event.errorStatusCode)
     }
     #if DEBUG
     func startLiveLayoutValidation(url: URL) {
@@ -1035,7 +1173,11 @@ struct PlaybackScreen: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .beebLaunchLive)) { _ in model.stop(); dismiss() }
-        .onChange(of: phase) { _, value in if value != .active { model.checkpoint() } }
+        .onChange(of: phase) { _, value in
+            if value != .active { model.checkpoint() }
+            if value == .background { model.sceneEnteredBackground() }
+            if value == .active { model.sceneBecameActive() }
+        }
     }
 }
 
