@@ -480,6 +480,9 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
     let playerController = AVPlayerViewController()
     let infoController = ProgrammeInfoViewController()
     private var backExitArmed = false
+    /// When the Info card was last closed: the same Menu press (and an immediate repeat) must not also exit.
+    private var infoHiddenAt = Date.distantPast
+    private var justClosedInfo: Bool { Date().timeIntervalSince(infoHiddenAt) < 0.6 }
     private var backGesture: PlayerBackGesture?
     var exitPlayer: (() -> Void)?
     private let badge: PlayerQualityOverlay
@@ -629,7 +632,7 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
         setNeedsFocusUpdate(); updateFocusIfNeeded()
     }
     private func hideInfo() {
-        infoVisible = false; backExitArmed = true
+        infoVisible = false; backExitArmed = true; infoHiddenAt = Date()
         infoController.view.isHidden = true
         badge.alpha = controlsVisible ? 1 : 0; badge.setControlsVisible(controlsVisible)
         setNeedsFocusUpdate(); updateFocusIfNeeded()
@@ -648,7 +651,7 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
             backExitArmed = true
             return false // Native Back dismisses the stream menu/error first.
         }
-        if gestureRecognizer === backGesture, infoVisible { return true }
+        if gestureRecognizer === backGesture, infoVisible || justClosedInfo { return true }   // keep the press away from AVKit
         if gestureRecognizer === backGesture, !backExitArmed, controlsVisible {
             // Leave the first press to AVKit. Do not tear down/recreate its
             // controls while it is closing Info; that can reopen the panel.
@@ -662,8 +665,11 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
         guard gesture.state == .began else { return }
         if infoVisible {
             backTrace("Back: hide Info")
+            // Let the recogniser run to .ended so this press stays consumed. Toggling isEnabled here cancelled it
+            // mid-press, UIKit then delivered the same Menu press onward and the full-screen player closed.
             hideInfo()
-            gesture.isEnabled = false; gesture.isEnabled = true
+        } else if justClosedInfo {
+            backTrace("Back: ignored right after closing Info")
         } else {
             backTrace("Back: exit")
             exitPlayer?()
