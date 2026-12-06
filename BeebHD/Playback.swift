@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
 import AVKit
+#if os(tvOS)
+import CoreMedia
+#endif
 
 @MainActor private struct PlaybackTracking {
     let history: WatchHistory
@@ -13,6 +16,8 @@ import AVKit
 @MainActor final class PlaybackModel: ObservableObject {
     @Published var loading = false
     @Published var status = "Ready to play."
+    /// One-off check (personal build): how the display rate was chosen. Shown over the player.
+    @Published var displayDiagnostic = ""
     @Published var error: String?
     @Published var qualityBadge: String?
     @Published var displayTitle = ""
@@ -238,6 +243,12 @@ import AVKit
             do {
                 let source = try await resolve(); try Task.checkCancellation()
                 guard id == generation else { return }
+                #if os(tvOS)
+                status = "Matching your TV's frame rate…"
+                await DisplayMatcher.shared.prepare(for: source, model: self)
+                try Task.checkCancellation()
+                guard id == generation else { return }
+                #endif
                 let playbackURL = await nativeSubtitleURL(for: source)
                 try Task.checkCancellation()
                 guard id == generation else { return }
@@ -252,6 +263,9 @@ import AVKit
                     }
                 }
                 player.replaceCurrentItem(with: item)
+                #if os(tvOS)
+                DisplayMatcher.shared.confirm(item: item, model: self)
+                #endif
                 if let programme { prepareInfo(programme: programme, versionID: source.versionID, item: item, generation: id) }
                 clockObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.2, preferredTimescale: 600), queue: .main) { [weak self] time in
                     Task { @MainActor [weak self] in
@@ -424,6 +438,7 @@ struct NativePlayer: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ container: PlayerContainerViewController, context: Context) {
         let controller = container.playerController
+        container.showDiagnostic(model.displayDiagnostic)
         if model.isLive, !controller.speeds.isEmpty { controller.speeds = [] }
         container.configureMenus(isLive:model.isLive)
         container.chooseAdditional = { [weak model] stream in model?.switchAdditionalStream(stream) }
@@ -567,15 +582,12 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
     }
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        // The stream may have been chosen before this view had a window: (re)apply now that it has one.
-        observeItems()
-        if let item = matchedPlayer?.currentItem { applyDisplayCriteria(for: item) }
         if let backGesture { view.window?.addGestureRecognizer(backGesture) }
     }
     override func viewWillDisappear(_ animated: Bool) {
         // Leaving the player: drop our preference so tvOS returns to the format chosen in
         // Settings > Video and Audio > Format on this Apple TV (nothing here assumes a particular rate).
-        stopMatchingDisplay()
+        DisplayMatcher.shared.reset()
         super.viewWillDisappear(animated)
     }
     override func viewDidDisappear(_ animated: Bool) {
@@ -583,79 +595,31 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
         super.viewDidDisappear(animated)
     }
 
-    // MARK: Match Content (frame rate / dynamic range)
-    // AVPlayerViewController only switches the display mode by itself when it owns the screen. Here it is embedded
-    // in this container, so the container applies the stream's display criteria to the window itself; otherwise
-    // 25/50 fps BBC streams play at the Apple TV's configured format (often 60 Hz) even with Match Content > Frame
-    // Rate on. Setting nil afterwards hands the display back to that configured format.
-    private var itemObservation: NSKeyValueObservation?
-    private var criteriaTask: Task<Void, Never>?
-    private var displayWindow: UIWindow?
-    private weak var matchedPlayer: AVPlayer?
-
+    // MARK: Match Content
+    // AVPlayerViewController only switches the display mode itself when it owns the screen; here it is embedded,
+    // so DisplayMatcher (driven by PlaybackModel, before playback starts) owns the display preference instead.
     func matchDisplay(to player: AVPlayer) {
         playerController.appliesPreferredDisplayCriteriaAutomatically = false
-        matchedPlayer = player
-        observeItems()
     }
 
-    private func observeItems() {
-        guard itemObservation == nil, let player = matchedPlayer else { return }
-        itemObservation = player.observe(\.currentItem, options: [.initial, .new]) { [weak self] player, _ in
-            Task { @MainActor [weak self] in self?.applyDisplayCriteria(for: player.currentItem) }
+    // One-off check (personal build): show how the display rate was chosen.
+    private let diagnosticLabel = UILabel()
+    func showDiagnostic(_ text: String) {
+        guard isViewLoaded else { return }
+        if diagnosticLabel.superview == nil {
+            diagnosticLabel.numberOfLines = 0
+            diagnosticLabel.font = .monospacedSystemFont(ofSize: 20, weight: .regular)
+            diagnosticLabel.textColor = .yellow
+            diagnosticLabel.backgroundColor = UIColor.black.withAlphaComponent(0.7)
+            diagnosticLabel.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(diagnosticLabel)
+            NSLayoutConstraint.activate([diagnosticLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 60),
+                                         diagnosticLabel.topAnchor.constraint(equalTo: view.topAnchor, constant: 40),
+                                         diagnosticLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 1700)])
         }
-    }
-
-    private func applyDisplayCriteria(for item: AVPlayerItem?) {
-        criteriaTask?.cancel()
-        guard let item else { return }
-        criteriaTask = Task { @MainActor [weak self] in
-            // 1. What the stream declares (HLS FRAME-RATE / VIDEO-RANGE): known before the first frame, so the TV can
-            //    switch before playback starts.
-            if let declared = try? await item.asset.load(.preferredDisplayCriteria) {
-                guard !Task.isCancelled else { return }
-                self?.setDisplayCriteria(declared)
-            }
-            // 2. Then the video track's real frame rate, in case the playlist didn't state it (Beeb often plays a
-            //    single-variant media playlist, which carries no FRAME-RATE). Early readings are meaningless (e.g.
-            //    10 fps while the first frames arrive), so wait for two agreeing, plausible readings and snap to a
-            //    standard rate. Setting criteria the display already matches doesn't switch it again.
-            var previous: Float = 0
-            for _ in 0..<60 {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                guard !Task.isCancelled, let self else { return }
-                guard let video = item.tracks.first(where: { $0.assetTrack?.mediaType == .video }),
-                      let track = video.assetTrack else { continue }
-                let rate = video.currentVideoFrameRate
-                defer { previous = rate }
-                guard (20...65).contains(rate), abs(rate - previous) < 0.5, let snapped = Self.standardFrameRate(rate) else { continue }
-                if let format = try? await track.load(.formatDescriptions).first, !Task.isCancelled {
-                    self.setDisplayCriteria(AVDisplayCriteria(refreshRate: snapped, formatDescription: format))
-                }
-                return
-            }
-        }
-    }
-
-    /// Nearest broadcast/film frame rate, or nil if the measurement isn't close to any of them.
-    static func standardFrameRate(_ measured: Float) -> Float? {
-        let rates: [Float] = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60]
-        guard let best = rates.min(by: { abs($0 - measured) < abs($1 - measured) }), abs(best - measured) < 1.0 else { return nil }
-        return best
-    }
-
-    private func setDisplayCriteria(_ criteria: AVDisplayCriteria) {
-        guard let window = view.window ?? displayWindow else { return }
-        displayWindow = window
-        let manager = window.avDisplayManager
-        if manager.isDisplayCriteriaMatchingEnabled { manager.preferredDisplayCriteria = criteria }
-    }
-
-    private func stopMatchingDisplay() {
-        criteriaTask?.cancel(); criteriaTask = nil
-        itemObservation?.invalidate(); itemObservation = nil
-        (view.window ?? displayWindow)?.avDisplayManager.preferredDisplayCriteria = nil
-        displayWindow = nil
+        diagnosticLabel.text = text
+        diagnosticLabel.isHidden = text.isEmpty
+        view.bringSubviewToFront(diagnosticLabel)
     }
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         gestureRecognizer !== backGesture && otherGestureRecognizer !== backGesture
@@ -1028,3 +992,131 @@ struct ReviewPlaybackView: View {
 }
 #endif
 #endif // !os(macOS)
+
+#if os(tvOS)
+/// Match Content: switch the Apple TV to the programme's frame rate before playback starts, so any blank screen
+/// while the TV changes mode happens on the loading screen (and at most once).
+/// 1. Rate: FRAME-RATE from BBC's master playlist, else from the playlist handed to the player (live and Beeb-built
+///    playlists state it), else 50 Hz (UK content is almost always 25 or 50 fps).
+/// 2. Apply it with a matching SDR/HLG format and wait for the switch to finish.
+/// 3. Once playing, measure the real frame rate and switch again only if it disagrees (e.g. a 24 fps film).
+/// Nothing happens unless Settings > Video and Audio > Match Content is on; leaving the player hands the display
+/// back to the format chosen in Settings.
+@MainActor final class DisplayMatcher {
+    static let shared = DisplayMatcher()
+    private var appliedRate: Float?
+    private var confirmTask: Task<Void, Never>?
+
+    private var window: UIWindow? {
+        UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+    }
+
+    func prepare(for source: PlaybackSource, model: PlaybackModel) async {
+        confirmTask?.cancel()
+        guard let window, window.avDisplayManager.isDisplayCriteriaMatchingEnabled else {
+            model.displayDiagnostic = "Match Content is off: not switching"; return
+        }
+        var stated = source.frameRate.map { Float($0) }, origin = "BBC master playlist", line = source.variantInfo
+        if stated == nil, let found = await Self.statedRate(in: source.url) { stated = found.rate; origin = "stream playlist"; line = found.line }
+        let rate = stated.flatMap(Self.standardFrameRate) ?? 50
+        if stated == nil { origin = "assumed (UK)" }
+        model.displayDiagnostic = "FRAME-RATE stated: \(stated.map { String($0) } ?? "no")\nline: \((line ?? "-").prefix(170))\nbefore play: \(rate) Hz (\(origin))"
+        guard let format = Self.format(height: source.requestedHeight ?? 1080, hlg: source.videoRange == "HLG") else { return }
+        apply(AVDisplayCriteria(refreshRate: rate, formatDescription: format), rate: rate, in: window)
+        // Hold playback until the TV has switched, so the opening seconds aren't lost behind a blank screen.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        var waited = 0
+        while window.avDisplayManager.isDisplayModeSwitchInProgress, waited < 60 {
+            try? await Task.sleep(nanoseconds: 100_000_000); waited += 1
+        }
+        model.displayDiagnostic += String(format: "\nswitch finished after %.1f s", 0.3 + Double(waited) / 10)
+    }
+
+    func confirm(item: AVPlayerItem, model: PlaybackModel) {
+        confirmTask?.cancel()
+        confirmTask = Task { [weak self, weak model] in
+            var previous: Float = 0
+            for _ in 0..<60 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled, let self else { return }
+                guard let video = item.tracks.first(where: { $0.assetTrack?.mediaType == .video }), let track = video.assetTrack else { continue }
+                let fps = video.currentVideoFrameRate
+                defer { previous = fps }
+                // Start-up readings are meaningless (e.g. 10 fps): wait for two agreeing, plausible readings.
+                guard (20...65).contains(fps), abs(fps - previous) < 0.5, let measured = Self.standardFrameRate(fps) else { continue }
+                if let applied = self.appliedRate, Self.displayRate(applied) == Self.displayRate(measured) {
+                    model?.displayDiagnostic += "\nmeasured \(fps) fps: matches, no second switch"; return
+                }
+                guard let window = self.window, window.avDisplayManager.isDisplayCriteriaMatchingEnabled,
+                      let format = try? await track.load(.formatDescriptions).first, !Task.isCancelled else { return }
+                self.apply(AVDisplayCriteria(refreshRate: measured, formatDescription: format), rate: measured, in: window)
+                model?.displayDiagnostic += "\nmeasured \(fps) fps: switched to \(measured) Hz"
+                return
+            }
+        }
+    }
+
+    func reset() {
+        confirmTask?.cancel(); confirmTask = nil
+        appliedRate = nil
+        window?.avDisplayManager.preferredDisplayCriteria = nil
+    }
+
+    private func apply(_ criteria: AVDisplayCriteria, rate: Float, in window: UIWindow) {
+        window.avDisplayManager.preferredDisplayCriteria = criteria
+        appliedRate = rate
+    }
+
+    /// Nearest broadcast/film frame rate, or nil if the measurement isn't close to any of them.
+    static func standardFrameRate(_ measured: Float) -> Float? {
+        let rates: [Float] = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60]
+        guard let best = rates.min(by: { abs($0 - measured) < abs($1 - measured) }), abs(best - measured) < 1.0 else { return nil }
+        return best
+    }
+
+    /// The display mode a content rate ends up in: 25 fps plays at 50 Hz and 30 at 60, so 50 and 25 need no
+    /// second switch.
+    static func displayRate(_ rate: Float) -> Float {
+        switch rate {
+        case 24.9...25.1: return 50
+        case 29.9...29.98: return 59.94
+        case 29.99...30.1: return 60
+        default: return rate
+        }
+    }
+
+    /// FRAME-RATE of the first variant in a master playlist, if the URL serves one.
+    static func statedRate(in url: URL) async -> (rate: Float, line: String)? {
+        var request = URLRequest(url: url); request.timeoutInterval = 3
+        guard let (data, _) = try? await URLSession.shared.data(for: request), data.count < 2_000_000 else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
+        for line in text.components(separatedBy: .newlines) where line.hasPrefix("#EXT-X-STREAM-INF:") {
+            guard let range = line.range(of: "FRAME-RATE=") else { continue }
+            let value = line[range.upperBound...].prefix { $0.isNumber || $0 == "." }
+            if let rate = Float(value) { return (rate, line) }
+        }
+        return nil
+    }
+
+    /// A stand-in video format so the TV can switch before the first frame: H.264/SDR (BT.709) or HEVC/HLG
+    /// (BT.2020), at the requested height.
+    static func format(height: Int, hlg: Bool) -> CMFormatDescription? {
+        let h = height > 0 ? height : 1080
+        let w = h >= 2160 ? 3840 : h >= 1080 ? 1920 : 1280
+        let extensions: [CFString: Any] = hlg ? [
+            kCMFormatDescriptionExtension_ColorPrimaries: kCMFormatDescriptionColorPrimaries_ITU_R_2020,
+            kCMFormatDescriptionExtension_TransferFunction: kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG,
+            kCMFormatDescriptionExtension_YCbCrMatrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_2020,
+        ] : [
+            kCMFormatDescriptionExtension_ColorPrimaries: kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+            kCMFormatDescriptionExtension_TransferFunction: kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+            kCMFormatDescriptionExtension_YCbCrMatrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
+        ]
+        var format: CMFormatDescription?
+        CMVideoFormatDescriptionCreate(allocator: nil, codecType: hlg ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+                                       width: Int32(w), height: Int32(h), extensions: extensions as CFDictionary,
+                                       formatDescriptionOut: &format)
+        return format
+    }
+}
+#endif

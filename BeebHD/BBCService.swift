@@ -25,6 +25,10 @@ struct PlaybackSource {
     var videoRange: String? = nil
     var versionID: String? = nil
     var liveCaptionTemplates: [URL] = []
+    /// FRAME-RATE of the chosen variant in BBC's master playlist, if BBC states it (used to switch the display
+    /// before playback); the raw #EXT-X-STREAM-INF line is kept for diagnostics.
+    var frameRate: Double? = nil
+    var variantInfo: String? = nil
 }
 enum BBCError: LocalizedError {
     case message(String)
@@ -36,6 +40,8 @@ struct Variant {
     let bandwidth: Int
     var codecs: String? = nil
     var videoRange: String? = nil
+    var frameRate: Double? = nil
+    var info: String? = nil
 }
 struct BBCService {
     static func pid(_ input: String) throws -> String {
@@ -143,7 +149,8 @@ struct BBCService {
                 if let url = resolve(line, base: base) {
                     result.append(Variant(url: url, height: capture("RESOLUTION=[0-9]+x([0-9]+)", a),
                                           bandwidth: capture("(?:[:,])BANDWIDTH=([0-9]+)", a),
-                                          codecs: attribute("CODECS", a), videoRange: attribute("VIDEO-RANGE", a)))
+                                          codecs: attribute("CODECS", a), videoRange: attribute("VIDEO-RANGE", a),
+                                          frameRate: attribute("FRAME-RATE", a).flatMap(Double.init), info: a))
                 }
                 attrs = nil
             }
@@ -174,7 +181,7 @@ struct BBCService {
                     if let error = selector.error {
                         throw BBCError.message("BBC playback service: \(error).")
                     }
-                    var fallback: URL?
+                    var fallback: URL?, fallbackVariant: Variant?
                     for master in selector.urls {
                         try Task.checkCancellation()
                         do {
@@ -183,21 +190,21 @@ struct BBCService {
                             let variants = Self.variants(text, base: master)
                             for variant in variants where variant.height >= 1080 && variant.height < 2160 {
                                 let media = String(decoding: try await fetch(variant.url), as: UTF8.self)
-                                if Self.validMediaPlaylist(media) { return PlaybackSource(url: variant.url, requested1080: true, versionID: fresh.version) }
+                                if Self.validMediaPlaylist(media) { return PlaybackSource(url: variant.url, requested1080: true, versionID: fresh.version, frameRate: variant.frameRate, variantInfo: variant.info) }
                             }
                             if let hd = variants.first(where: { $0.height >= 720 && $0.height < 2160 }), let url = Self.fullHDURL(hd.url) {
                                 if let data = try? await fetch(url) {
                                     let media = String(decoding: data, as: UTF8.self)
                                     if Self.validMediaPlaylist(media) && media.contains("video=12000000") {
-                                        return PlaybackSource(url: url, requested1080: true, versionID: fresh.version)
+                                        return PlaybackSource(url: url, requested1080: true, versionID: fresh.version, frameRate: hd.frameRate, variantInfo: hd.info)
                                     }
                                 }
                             }
-                            if fallback == nil { fallback = variants.first(where: { $0.height < 2160 })?.url }
+                            if fallback == nil, let v = variants.first(where: { $0.height < 2160 }) { fallback = v.url; fallbackVariant = v }
                         } catch is CancellationError { throw CancellationError() }
                         catch { lastError = error }
                     }
-                    if !require1080, let fallback { return PlaybackSource(url: fallback, requested1080: false, versionID: fresh.version) }
+                    if !require1080, let fallback { return PlaybackSource(url: fallback, requested1080: false, versionID: fresh.version, frameRate: fallbackVariant?.frameRate, variantInfo: fallbackVariant?.info) }
                 } catch is CancellationError { throw CancellationError() }
                 catch { lastError = error }
             }
