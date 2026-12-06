@@ -335,7 +335,10 @@ import CoreMedia
                     }
                     let duration = item.duration.seconds
                     let position = duration.isFinite && duration > 0 ? min(context.resumePosition, max(0, duration - 2)) : context.resumePosition
-                    let sought = await player.seek(to: CMTime(seconds: position, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                    // Up to 2 s early is fine for a resume and lets AVPlayer start at a nearby segment/keyframe
+                    // instead of decoding forward to the exact frame.
+                    let sought = await player.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                                                   toleranceBefore: CMTime(seconds: 2, preferredTimescale: 600), toleranceAfter: .zero)
                     try Task.checkCancellation()
                     guard generation == id else { return }
                     guard sought else { throw BBCError.message("Unable to seek to the saved position. Close and retry.") }
