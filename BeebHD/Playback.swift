@@ -1021,6 +1021,9 @@ struct PlaybackScreen: View {
                     }
                     Text(model.status).font(.system(size: 24)).foregroundStyle(.secondary).lineLimit(1)
                 }.frame(maxWidth: 1300).padding(60)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // Opaque, so the system player's own spinner and blue backdrop don't show through underneath.
+                    .background(Color.beebBackground.ignoresSafeArea())
                     .allowsHitTesting(false).accessibilityElement(children: .combine)
             }
             if let error = model.error {
