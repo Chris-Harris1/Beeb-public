@@ -229,10 +229,17 @@ struct BBCService {
                         throw BBCError.message("BBC playback service: \(error).")
                     }
                     var fallback: URL?, fallbackVariant: Variant?
-                    for master in selector.urls {
+                    // Request every master playlist at once, but still use them in the selector's preference
+                    // order; whatever is still loading is cancelled once a stream is chosen (or this set fails).
+                    let service = self
+                    let pending = selector.urls.map { url in Task { try await service.fetch(url) } }
+                    defer { pending.forEach { $0.cancel() } }
+                    for (index, master) in selector.urls.enumerated() {
                         try Task.checkCancellation()
                         do {
-                            let text = String(decoding: try await fetch(master), as: UTF8.self)
+                            let request = pending[index]
+                            let body = try await withTaskCancellationHandler { try await request.value } onCancel: { request.cancel() }
+                            let text = String(decoding: body, as: UTF8.self)
                             guard text.hasPrefix("#EXTM3U") else { continue }
                             let variants = Self.variants(text, base: master)
                             for variant in variants where variant.height >= 1080 && variant.height < 2160 {
