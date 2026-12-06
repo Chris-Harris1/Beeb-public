@@ -95,10 +95,7 @@ import CoreMedia
         begin(programme: programme, tracking: context, title: programme.showTitle ?? programme.title, subtitle: programme.episodeSubtitle ?? "", minimumHeight: quality == .uhd ? 2160 : (quality == .hd && require1080 ? 1080 : 0), ready: ready) {
             if let sourceResolver = self.sourceResolver { return try await sourceResolver(programme, quality) }
             if quality == .automatic {
-                // Settings > Prefer HD (faster start), on by default: only try 4K for programmes BBC lists in 4K,
-                // rather than trying it first for every programme when BBC UHD is set up.
-                let preferHD = UserDefaults.standard.object(forKey: "preferHDFasterStart") as? Bool ?? true
-                let canTryUHD = preferHD ? programme.uhdListed == true : (UHDIdentityVault.isConfigured || programme.uhdListed == true)
+                let canTryUHD = UHDIdentityVault.isConfigured || programme.uhdListed == true
                 return try await PlaybackPolicy.bestSource(uhd: canTryUHD ? {
                     if UHDIdentityVault.isConfigured { return try await self.uhdAccess.source(for: programme) }
                     return try await UHDService().source(for: programme)
