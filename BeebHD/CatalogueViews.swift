@@ -425,7 +425,7 @@ struct DiscoveryHome<Header: View>: View {
                         }
                     }
                 } else if catalogue.loading { ProgressView("Getting the latest programmes…") }
-                else { Button("Retry homepage") { Task { await catalogue.refreshHome() } } }
+                else { Button("Retry homepage") { Task { await catalogue.refreshHome(force: true) } } }
                 }.disabled(menuOpen).padding(.leading, menuOpen ? 368 : 64).padding(.trailing, 64)
                     .padding(.top, 34).padding(.bottom, 60)
                     .animation(.easeOut(duration: 0.2), value: menuOpen)
@@ -563,7 +563,7 @@ private struct ClassicDiscoveryHome: View {
                         }
                     }
                 } else if catalogue.loading { ProgressView("Getting the latest programmes…") }
-                else { Button("Retry homepage") { Task { await catalogue.refreshHome() } } }
+                else { Button("Retry homepage") { Task { await catalogue.refreshHome(force: true) } } }
             }.padding(.horizontal, 64).padding(.vertical, 26)
         }.scrollClipDisabled()
         .onAppear { visible = true }
@@ -916,12 +916,14 @@ struct CatalogueShowView: View {
             }.padding(60)
         }.task(id: state.retry) {
             state.error = nil
+            // Show the last known copy straight away, then swap in the refreshed one.
+            if state.show == nil, let cached = await catalogue.cachedCopy(show), !Task.isCancelled { state.show = cached }
             do {
                 state.show = try await catalogue.open(show)
                 if preferUHDSeries && state.seriesID.isEmpty {
                     state.seriesID = orderedSeries.last(where: { $0.episodes.contains { $0.programme.uhdListed == true } })?.id ?? ""
                 }
-            } catch { if !Task.isCancelled { state.error = error.localizedDescription } }
+            } catch { if !Task.isCancelled && state.show == nil { state.error = error.localizedDescription } }
         }.defaultFocus($focusedEpisode, visibleEpisodes.first?.id)
         .task(id: visibleEpisodes.first?.id) {
             guard let first = visibleEpisodes.first?.id else { return }
@@ -1249,7 +1251,7 @@ struct SettingsView: View {
                 NavigationLink {
                     RegionSelectionView(title: "BBC Two version", choices: RegionalChannels.bbcTwo, selection: $bbcTwo)
                 } label: { RegionSettingLabel(title: "BBC Two version", value: RegionalChannels.bbcTwo.first { $0.id == bbcTwo }?.title ?? "England / Scotland") }.rememberSidebarFocus()
-                Button("Refresh homepage") { Task { await catalogue.refreshHome() } }.disabled(catalogue.loading).rememberSidebarFocus()
+                Button("Refresh homepage") { Task { await catalogue.refreshHome(force: true) } }.disabled(catalogue.loading).rememberSidebarFocus()
                 Text("Programme listings load only when you select a category or letter. Series and episodes load when you open a programme. Saved programmes include all their series.")
                 if let warning = catalogue.storageWarning { Text(warning).foregroundStyle(.orange) }
                 UHDSetupView()

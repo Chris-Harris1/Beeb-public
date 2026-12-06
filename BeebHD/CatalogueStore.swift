@@ -14,6 +14,8 @@ import SwiftUI
     private var started = false
     private var details: [String: CatalogueShow] = [:]
     private var recent = [String]()
+    private var detailsAt: [String: Date] = [:]
+    private var lastHomeRefresh: Date?
     init(discovery: DiscoveryAPI = DiscoveryAPI(), catalogue: CatalogueAPI = CatalogueAPI(), cache: DiscoveryCache = DiscoveryCache()) {
         self.discovery = discovery; self.catalogue = catalogue; self.cache = cache
     }
@@ -26,13 +28,17 @@ import SwiftUI
         genres = await cache.read([Genre].self, key: "genres") ?? []
         await refreshHome()
     }
-    func refreshHome() async {
+    /// Refreshes the homepage. Coming back to the app refreshes at most every 10 minutes (it downloads the whole
+    /// iPlayer homepage); the Refresh/Retry buttons pass force.
+    func refreshHome(force: Bool = false) async {
         #if DEBUG
         if ProcessInfo.processInfo.environment["BEEB_UI_PREVIEW"] != nil { loadUIFixture(); return }
         #endif
+        if !force, error == nil, let last = lastHomeRefresh, Date().timeIntervalSince(last) < 600 { return }
         guard !loading else { return }; loading = true; error = nil
         defer { loading = false }
-        details.removeAll(); recent.removeAll()
+        lastHomeRefresh = Date()
+        // Programme details are kept (they expire after 30 minutes in open) so reopening a show stays quick.
         do {
             async let feed = discovery.homepage()
             async let categories = discovery.genres()
@@ -58,11 +64,22 @@ import SwiftUI
     }
     #endif
 
+    /// The last known copy of a programme (memory, else disk), for showing the page at once while open() refreshes.
+    func cachedCopy(_ show: CatalogueShow) async -> CatalogueShow? {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["BEEB_UI_PREVIEW"] == "programme" { return nil }
+        #endif
+        if let loaded = details[show.id] { return loaded }
+        return await cache.read(CatalogueShow.self, key: "show-" + show.id)
+    }
+
     func open(_ show: CatalogueShow) async throws -> CatalogueShow {
         #if DEBUG
         if ProcessInfo.processInfo.environment["BEEB_UI_PREVIEW"] == "programme" { return show }
         #endif
-        if let loaded = details[show.id] { programmeOpened?(loaded, show.id); return loaded }
+        if let loaded = details[show.id], let at = detailsAt[show.id], Date().timeIntervalSince(at) < 1800 {
+            programmeOpened?(loaded, show.id); return loaded
+        }
         let old = await cache.read(CatalogueShow.self, key: "show-" + show.id)
         do {
             let metadata: CatalogueShow
@@ -70,8 +87,8 @@ import SwiftUI
                 metadata = try await discovery.parent(of: Programme(id: episodeID, title: show.title, summary: "", image: nil, version: "", guidance: nil))
             } else { metadata = try await discovery.show(show.id) }
             let updated = try await catalogue.details(metadata)
-            details[show.id] = updated; recent.removeAll { $0 == show.id }; recent.append(show.id)
-            while recent.count > 12 { details.removeValue(forKey: recent.removeFirst()) }
+            details[show.id] = updated; detailsAt[show.id] = Date(); recent.removeAll { $0 == show.id }; recent.append(show.id)
+            while recent.count > 12 { let gone = recent.removeFirst(); details.removeValue(forKey: gone); detailsAt.removeValue(forKey: gone) }
             try? await cache.write(updated, key: "show-" + show.id)
             programmeOpened?(updated, show.id)
             return updated
