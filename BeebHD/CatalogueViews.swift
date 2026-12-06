@@ -292,8 +292,12 @@ private struct BeebTabButton: View {
     private var focused: Bool { focus.wrappedValue == tab }
     var body: some View {
         Button(action: action) {
-            Label(tab.rawValue, systemImage: tab.icon).font(.system(size: 25, weight: .semibold))
-                .labelStyle(.titleAndIcon).frame(maxWidth: .infinity, alignment: .leading)
+            // Every icon gets the same fixed-width slot (centred), so all labels start at the same x.
+            HStack(spacing: 14) {
+                Image(systemName: tab.icon).frame(width: 46, alignment: .center).accessibilityHidden(true)
+                Text(tab.rawValue)
+            }.font(.system(size: 25, weight: .semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 20).frame(height: 68)
                 .foregroundStyle(focused ? Color.black : .white.opacity(selected == tab ? 1 : 0.75))
                 .background(focused ? Color.white : selected == tab ? .white.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 18))
