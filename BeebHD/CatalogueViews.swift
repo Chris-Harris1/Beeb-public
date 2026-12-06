@@ -1212,6 +1212,7 @@ struct SettingsView: View {
     @AppStorage("display4KUHDCategory") private var display4KUHDCategory = true
     @AppStorage("offerLiveFromStart") private var offerLiveFromStart = false
     @AppStorage("autoplayNextEpisode") private var autoplayNextEpisode = true
+    @AppStorage("preferHDFasterStart") private var preferHDFasterStart = true
     @AppStorage("homescreenLayout") private var homescreenLayout = "Modern"
     @AppStorage("modernNavigation") private var modernNavigation = "Sidebar"
     @AppStorage("bbcOneRegion") private var bbcOne = "bbc_one_london"
@@ -1325,6 +1326,9 @@ struct SettingsView: View {
                 Toggle("Display 4K UHD category", isOn: $display4KUHDCategory)
                     .accessibilityIdentifier("Display4KUHDCategoryToggle").rememberSidebarFocus()
                 Text("Playback automatically selects the best available quality, including 4K HDR when available. Live channel quality adapts to the stream BBC supplies.").foregroundStyle(.secondary)
+                Toggle("Prefer HD (faster start)", isOn: $preferHDFasterStart)
+                Text("When on, 4K is tried only for programmes BBC lists in 4K, so everything else starts sooner. Turn off to try 4K first for every programme (slower to start).")
+                    .font(.system(size: 22)).foregroundStyle(.secondary)
                 NavigationLink {
                     FavouriteChannelsView(channels: LiveShelfChannel.defaults)
                 } label: {
