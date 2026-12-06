@@ -10,8 +10,7 @@ name: Build unsigned IPA
 
 on:
   push:
-    branches: ["**"]
-    paths-ignore: ["**.md", "docs/**"]
+    branches: ["**"]   # every push builds, including empty "rebuild" commits
   workflow_dispatch:
 
 permissions:
