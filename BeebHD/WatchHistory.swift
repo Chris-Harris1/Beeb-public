@@ -27,44 +27,51 @@ struct EpisodeProgress: Codable, Equatable {
 }
 
 enum EpisodeSequence {
-    private static func number(_ text: String, pattern: String) -> Int? {
-        guard let expression = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-              let match = expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+    // Compiled once: building regexes and date formatters per comparison made sorting long shows very slow.
+    private static let seasonPattern = try! NSRegularExpression(pattern: "\\b(?:series|season)\\s+(\\d+)\\b", options: .caseInsensitive)
+    private static let positionPattern = try! NSRegularExpression(pattern: "^\\s*(?:episode\\s+)?(\\d+)(?:[.:]\\s*|\\s+|$)", options: .caseInsensitive)
+    private static let fractionalDates: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return formatter
+    }()
+    private static let plainDates = ISO8601DateFormatter()
+    private static func number(_ text: String, _ expression: NSRegularExpression) -> Int? {
+        guard let match = expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let range = Range(match.range(at: 1), in: text) else { return nil }
         return Int(text[range])
     }
     private static func season(_ episode: CatalogueEpisode) -> Int? {
-        number(episode.seriesTitle + " " + episode.subtitle, pattern: "\\b(?:series|season)\\s+(\\d+)\\b")
+        number(episode.seriesTitle + " " + episode.subtitle, seasonPattern)
     }
     private static func position(_ episode: CatalogueEpisode) -> Int? {
         if let value = episode.parentPosition, value > 0 { return value }
         let subtitle = episode.subtitle.components(separatedBy: ": ").last ?? episode.subtitle
-        return number(subtitle, pattern: "^\\s*(?:episode\\s+)?(\\d+)(?:[.:]\\s*|\\s+|$)")
+        return number(subtitle, positionPattern)
     }
     private static func date(_ episode: CatalogueEpisode) -> Date? {
         guard let value = episode.broadcastDate else { return nil }
-        let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+        return fractionalDates.date(from: value) ?? plainDates.date(from: value)
     }
     /// BBC pages may arrive newest-first. Use explicit episode positions, then dates,
     /// and preserve source order when no comparable ordering metadata is supplied.
     static func ordered(_ episodes: [CatalogueEpisode]) -> [CatalogueEpisode] {
-        episodes.enumerated().sorted { left, right in
-            let a = left.element, b = right.element
-            let sa = season(a) ?? Int.max, sb = season(b) ?? Int.max
-            if sa != sb { return sa < sb }
-            let pa = position(a) ?? Int.max, pb = position(b) ?? Int.max
-            if pa != pb { return pa < pb }
-            let da = date(a) ?? .distantFuture, db = date(b) ?? .distantFuture
-            if da != db { return da < db }
-            return left.offset < right.offset
-        }.map(\.element)
+        // Work out each episode's keys once (not twice per comparison), then sort on them.
+        let keyed = episodes.enumerated().map { offset, episode in
+            (episode: episode, season: season(episode) ?? Int.max, position: position(episode) ?? Int.max,
+             date: date(episode) ?? .distantFuture, offset: offset)
+        }
+        return keyed.sorted { a, b in
+            if a.season != b.season { return a.season < b.season }
+            if a.position != b.position { return a.position < b.position }
+            if a.date != b.date { return a.date < b.date }
+            return a.offset < b.offset
+        }.map(\.episode)
     }
     static func orderedSeries(_ series: [CatalogueSeries]) -> [CatalogueSeries] {
-        series.enumerated().sorted { left, right in
-            if let a = left.element.episodes.first.flatMap(season), let b = right.element.episodes.first.flatMap(season), a != b { return a < b }
-            return left.offset < right.offset
-        }.map(\.element)
+        let keyed = series.enumerated().map { (series: $0.element, season: $0.element.episodes.first.flatMap(season), offset: $0.offset) }
+        return keyed.sorted { a, b in
+            if let x = a.season, let y = b.season, x != y { return x < y }
+            return a.offset < b.offset
+        }.map(\.series)
     }
     static func next(after current: CatalogueEpisode, in show: CatalogueShow) -> CatalogueEpisode? {
         let candidates = show.episodes.filter { $0.id != current.id }

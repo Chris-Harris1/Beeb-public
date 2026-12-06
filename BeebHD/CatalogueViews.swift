@@ -783,6 +783,30 @@ struct ShowCard: View {
     @Published var error: String?
     @Published var retry = 0
     @Published var episodePage = 1
+    /// The episode grid lists the newest episode first by default; the toggle restores oldest first.
+    @Published var newestFirst = true
+
+    // Sorting a long show's episodes is expensive, and the view's body runs on every focus move, so the grouped
+    // series and each series' oldest-first order are computed once per episode list, not on every redraw.
+    private var cacheKey = ""
+    private var cachedSeries: [CatalogueSeries] = []
+    private var cachedOrder: [String: [CatalogueEpisode]] = [:]
+    private func refresh(_ show: CatalogueShow) {
+        let key = "\(show.id)|\(show.indexedAt?.timeIntervalSince1970 ?? 0)|\(show.episodes.count)|\(show.episodes.first?.id ?? "")|\(show.episodes.last?.id ?? "")"
+        guard key != cacheKey else { return }
+        cacheKey = key
+        cachedSeries = EpisodeSequence.orderedSeries(show.series)
+        cachedOrder = [:]
+    }
+    func series(of show: CatalogueShow) -> [CatalogueSeries] { refresh(show); return cachedSeries }
+    /// Oldest first (series order, episode position, then date), as EpisodeSequence.ordered.
+    func episodes(of series: CatalogueSeries, in show: CatalogueShow) -> [CatalogueEpisode] {
+        refresh(show)
+        if let hit = cachedOrder[series.id] { return hit }
+        let ordered = EpisodeSequence.ordered(series.episodes)
+        cachedOrder[series.id] = ordered
+        return ordered
+    }
 }
 struct CatalogueShowView: View {
     let show: CatalogueShow
@@ -801,19 +825,24 @@ struct CatalogueShowView: View {
             if !record.completed { return ("Resume", record.episode.programme, record.episode.subtitle) }
             if let next = record.nextEpisode { return ("Next episode", next.programme, next.subtitle) }
         }
-        guard let series = orderedSeries.first, let first = EpisodeSequence.ordered(series.episodes).first else { return nil }
+        guard let series = orderedSeries.first, let first = state.episodes(of: series, in: current).first else { return nil }
         return ("Start watching", first.programme, first.subtitle)
     }
     var current: CatalogueShow { state.show ?? show }
-    var orderedSeries: [CatalogueSeries] { EpisodeSequence.orderedSeries(current.series) }
+    /// Two full rows of the four-column grid; smaller pages keep opening a long-running show quick.
+    static let episodesPerPage = 8
+    var orderedSeries: [CatalogueSeries] { state.series(of: current) }
     var selectedEpisodes: [CatalogueEpisode] {
         let group = orderedSeries.first { $0.id == state.seriesID } ?? orderedSeries.last   // newest series by default
-        let episodes = EpisodeSequence.ordered(group?.episodes ?? [])
+        var episodes = group.map { state.episodes(of: $0, in: current) } ?? []
+        if state.newestFirst { episodes.reverse() }
         return ProfileStore.shared.kidsMode ? episodes.filter { ($0.programme.guidance ?? "").isEmpty } : episodes
     }
-    var visibleEpisodes: [CatalogueEpisode] { Array(selectedEpisodes.dropFirst((state.episodePage - 1) * 30).prefix(30)) }
-    /// Series and paging controls sit between the header and the grid; Up must reach them rather than jump to Saved.
-    var hasControlsAboveGrid: Bool { orderedSeries.count > 1 || selectedEpisodes.count > 30 }
+    var visibleEpisodes: [CatalogueEpisode] {
+        Array(selectedEpisodes.dropFirst((state.episodePage - 1) * Self.episodesPerPage).prefix(Self.episodesPerPage))
+    }
+    /// Series, order and paging controls sit between the header and the grid; Up must reach them rather than jump to Saved.
+    var hasControlsAboveGrid: Bool { orderedSeries.count > 1 || selectedEpisodes.count > 1 }
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         ScrollView {
@@ -847,11 +876,17 @@ struct CatalogueShowView: View {
                         }.padding(.vertical, 30).padding(.horizontal, 24)
                     }.scrollClipDisabled().padding(.horizontal, -24).focusSection()   // Up from any episode lands here
                 }
-                if selectedEpisodes.count > 30 {
+                if selectedEpisodes.count > 1 {
+                    let per = Self.episodesPerPage
                     HStack(spacing: 24) {
-                        Button("Previous episodes") { state.episodePage -= 1 }.disabled(state.episodePage <= 1)
-                        Text("Episodes \((state.episodePage - 1) * 30 + 1)–\(min(state.episodePage * 30, selectedEpisodes.count))")
-                        Button("More episodes") { state.episodePage += 1 }.disabled(state.episodePage * 30 >= selectedEpisodes.count)
+                        Button(state.newestFirst ? "Newest first" : "Oldest first", systemImage: "arrow.up.arrow.down") {
+                            state.newestFirst.toggle(); state.episodePage = 1
+                        }
+                        if selectedEpisodes.count > per {
+                            Button("Previous episodes") { state.episodePage -= 1 }.disabled(state.episodePage <= 1)
+                            Text("Episodes \((state.episodePage - 1) * per + 1)–\(min(state.episodePage * per, selectedEpisodes.count)) of \(selectedEpisodes.count)")
+                            Button("More episodes") { state.episodePage += 1 }.disabled(state.episodePage * per >= selectedEpisodes.count)
+                        }
                     }.frame(maxWidth: .infinity, alignment: .leading).focusSection()
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 380), spacing: 36)], spacing: 30) {  // 4 columns (3 in sidebar layout)
@@ -870,11 +905,12 @@ struct CatalogueShowView: View {
                         .frame(height: 24).offset(y: -26)
                 }
                 if state.show != nil && selectedEpisodes.isEmpty { Text("No episodes are currently available.").foregroundStyle(.secondary) }
-                if selectedEpisodes.count > 30 {   // pager at the bottom too
+                if selectedEpisodes.count > Self.episodesPerPage {   // pager at the bottom too
+                    let per = Self.episodesPerPage
                     HStack(spacing: 24) {
                         Button("Previous episodes") { state.episodePage -= 1 }.disabled(state.episodePage <= 1)
-                        Text("Episodes \((state.episodePage - 1) * 30 + 1)–\(min(state.episodePage * 30, selectedEpisodes.count))")
-                        Button("More episodes") { state.episodePage += 1 }.disabled(state.episodePage * 30 >= selectedEpisodes.count)
+                        Text("Episodes \((state.episodePage - 1) * per + 1)–\(min(state.episodePage * per, selectedEpisodes.count)) of \(selectedEpisodes.count)")
+                        Button("More episodes") { state.episodePage += 1 }.disabled(state.episodePage * per >= selectedEpisodes.count)
                     }.padding(.top, 20)
                 }
             }.padding(60)

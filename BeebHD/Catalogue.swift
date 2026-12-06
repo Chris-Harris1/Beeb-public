@@ -46,17 +46,23 @@ struct CatalogueShow: Codable, Identifiable, Hashable {
     /// in one list that opens at the oldest series. When the subtitles name two or more series ("Series 72:
     /// Episode 7"), group by them instead. Specials join the series broadcast nearest to them (within six weeks);
     /// any others form a Specials group, kept first so the newest series stays last (the default tab).
+    private static let subtitleSeriesPattern = try! NSRegularExpression(pattern: "^\\s*(?:series|season)\\s+(\\d+)\\b", options: .caseInsensitive)
+    private static let fractionalDates: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return formatter
+    }()
+    private static let plainDates = ISO8601DateFormatter()
     static func seriesFromSubtitles(_ episodes: [CatalogueEpisode]) -> [CatalogueSeries]? {
-        guard episodes.count > 1, Set(episodes.map(\.sliceID)).count == 1, let expression = try? NSRegularExpression(pattern: "^\\s*(?:series|season)\\s+(\\d+)\\b", options: .caseInsensitive) else { return nil }
+        guard episodes.count > 1, Set(episodes.map(\.sliceID)).count == 1 else { return nil }
+        let expression = Self.subtitleSeriesPattern
         func number(_ episode: CatalogueEpisode) -> Int? {
             let text = episode.subtitle
             guard let match = expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
                   let range = Range(match.range(at: 1), in: text) else { return nil }
             return Int(text[range])
         }
-        let iso = ISO8601DateFormatter(), fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        func date(_ episode: CatalogueEpisode) -> Date? { episode.broadcastDate.flatMap { fractional.date(from: $0) ?? iso.date(from: $0) } }
+        var dates = [String: Date]()   // each episode's date parsed once; the nearest-series search reads them repeatedly
+        for episode in episodes { if let value = episode.broadcastDate, let parsed = Self.fractionalDates.date(from: value) ?? Self.plainDates.date(from: value) { dates[episode.id] = parsed } }
+        func date(_ episode: CatalogueEpisode) -> Date? { dates[episode.id] }
         var groups = [Int: [CatalogueEpisode]](), loose = [CatalogueEpisode]()
         for episode in episodes { if let n = number(episode) { groups[n, default: []].append(episode) } else { loose.append(episode) } }
         guard groups.count >= 2 else { return nil }
