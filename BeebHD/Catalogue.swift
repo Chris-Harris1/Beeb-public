@@ -44,6 +44,13 @@ struct CatalogueShow: Codable, Identifiable, Hashable {
         if parts.isEmpty, let genre = genreLabel?.trimmingCharacters(in: .whitespaces), !genre.isEmpty { parts.append(genre) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
+    /// Kids profiles search only programmes that BBC files under CBeebies or CBBC *and* that come from the CBeebies
+    /// or CBBC channel. Anything without both (including listings with no category data) is left out.
+    var isForChildren: Bool {
+        let kids = ["cbeebies", "cbbc"]
+        return categories.contains { kids.contains($0.lowercased()) }
+            && kids.contains(channel.trimmingCharacters(in: .whitespaces).lowercased())
+    }
     var series: [CatalogueSeries] {
         if let numbered = Self.seriesFromSubtitles(episodes) { return numbered }
         var order = [String](), groups = [String: [CatalogueEpisode]]()

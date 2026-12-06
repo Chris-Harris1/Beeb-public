@@ -32,7 +32,7 @@ struct UHDCategoryView: View {
     }
 }
 
-private struct SearchRequest: Hashable { let query: String; let revision: Int }
+private struct SearchRequest: Hashable { let query: String; let revision: Int; var kids = false }
 
 /// The last few searches, kept on this Apple TV only.
 enum RecentSearches {
@@ -76,8 +76,12 @@ struct CatalogueSearchView: View {
     @State private var results: [CatalogueShow] = []
     @State private var searching = false
     @State private var recent: [String] = RecentSearches.load()
-    @State private var recentShows: [CatalogueShow] = RecentSearchShows.load()
+    @State private var recentShows: [CatalogueShow] = RecentSearchShows.load().filter { !ProfileStore.shared.kidsMode || $0.isForChildren }
+    @ObservedObject private var profiles = ProfileStore.shared
+    /// Kids profile: only CBeebies/CBBC programmes, and no Popular row (that's BBC's general homepage list).
+    private var kids: Bool { profiles.kidsMode }
     private var popular: HomeRow? {
+        guard !kids else { return nil }
         let rows = catalogue.home?.rows ?? []
         return rows.first { $0.title.localizedCaseInsensitiveContains("popular") } ?? rows.first
     }
@@ -131,7 +135,7 @@ struct CatalogueSearchView: View {
         .searchable(text: $query, prompt: "Search")
         .onChange(of: query) { _, value in Self.lastQuery = value }
         .onAppear { Task { await refreshRecent() } }   // back from a programme opened from the results
-        .task(id: SearchRequest(query: query, revision: index.searchRevision)) {
+        .task(id: SearchRequest(query: query, revision: index.searchRevision, kids: kids)) {
             guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 results = []; searching = false; await refreshRecent(); return
             }
@@ -139,7 +143,8 @@ struct CatalogueSearchView: View {
             do {
                 // Coalesce partial dictated words without delaying the text field.
                 try await Task.sleep(for: .milliseconds(120))
-                let matches = try await index.search(query)
+                let all = try await index.search(query)
+                let matches = kids ? all.filter(\.isForChildren) : all
                 try Task.checkCancellation()
                 results = matches; searching = false
                 // Remember a search once it has settled (no typing for 2 s) and found something.
@@ -158,9 +163,10 @@ struct CatalogueSearchView: View {
     /// that didn't open one (so older searches show a tile too).
     private func refreshRecent() async {
         recent = RecentSearches.load()
-        var shows = RecentSearchShows.load()
+        let kidsOnly = kids
+        var shows = RecentSearchShows.load().filter { !kidsOnly || $0.isForChildren }
         for term in recent where shows.count < 10 {
-            guard let top = try? await index.search(term).first else { continue }
+            guard let top = try? await index.search(term).first(where: { !kidsOnly || $0.isForChildren }) else { continue }
             if !shows.contains(where: { $0.id == top.id }) { shows.append(top) }
         }
         recentShows = shows

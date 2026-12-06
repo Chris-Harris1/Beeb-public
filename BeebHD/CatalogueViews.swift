@@ -23,7 +23,7 @@ struct HomeView: View {
     @AppStorage("modernNavigation") private var modernNavigation = "Sidebar"
     @AppStorage("display4KUHDCategory") private var display4KUHDCategory = true
     private var visibleTabs: [BeebTab] {
-        BeebTab.allCases.filter { (display4KUHDCategory || $0 != .uhd) && (!ProfileStore.shared.kidsMode || [.home, .live, .saved].contains($0)) }
+        BeebTab.allCases.filter { (display4KUHDCategory || $0 != .uhd) && (!ProfileStore.shared.kidsMode || [.home, .search, .live, .saved].contains($0)) }
     }
     private var modern: Bool { homescreenLayout == "Modern" }
     private var usesSidebar: Bool { modern && modernNavigation == "Sidebar" }
