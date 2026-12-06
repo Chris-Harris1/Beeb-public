@@ -151,6 +151,7 @@ struct CatalogueAPI {
         p.durationText = (version["duration"] as? [String: Any])?["text"] as? String
         p.firstBroadcast = version["first_broadcast"] as? String
         p.firstBroadcastDateTime = version["first_broadcast_date_time"] as? String
+        p.availableUntil = Programme.parseDate((version["availability"] as? [String: Any])?["end"] as? String)
         p.showID = value["tleo_id"] as? String
         p.showTitle = title
         p.episodeSubtitle = subtitle.isEmpty ? nil : subtitle

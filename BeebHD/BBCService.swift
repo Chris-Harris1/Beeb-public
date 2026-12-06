@@ -17,6 +17,41 @@ struct Programme: Identifiable, Codable, Hashable {
     var durationText: String? = nil
     var firstBroadcast: String? = nil
     var firstBroadcastDateTime: String? = nil
+    /// End of the chosen version's availability window (iBL versions[].availability.end).
+    var availableUntil: Date? = nil
+}
+extension Programme {
+    private static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
+    }()
+    private static let isoPlain = ISO8601DateFormatter()
+    private static let dayMonth: DateFormatter = {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_GB"); f.setLocalizedDateFormatFromTemplate("EEE d MMM"); return f
+    }()
+    static func parseDate(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        return isoFractional.date(from: raw) ?? isoPlain.date(from: raw)
+    }
+    /// Whole days until the programme leaves iPlayer (nil when unknown or more than a year away).
+    var daysLeft: Int? {
+        guard let end = availableUntil else { return nil }
+        let days = Int((end.timeIntervalSinceNow / 86400).rounded(.down))
+        return days >= 0 && days < 365 ? days : nil
+    }
+    var leavingSoon: Bool { (daysLeft ?? 99) <= 7 }
+    var daysLeftText: String? {
+        guard let days = daysLeft else { return nil }
+        return days == 0 ? "Last day" : days == 1 ? "1 day left" : days <= 30 ? "\(days) days left" : nil
+    }
+    /// "58 min · Sat 30 Nov · 12 days left" from data the catalogue already provides.
+    var metadataLine: String {
+        var parts = [String]()
+        if let duration = durationText, !duration.isEmpty { parts.append(duration) }
+        if let aired = Self.parseDate(firstBroadcastDateTime) { parts.append(Self.dayMonth.string(from: aired)) }
+        else if let aired = firstBroadcast, !aired.isEmpty { parts.append(aired) }
+        if let left = daysLeftText { parts.append(left) }
+        return parts.joined(separator: " · ")
+    }
 }
 struct PlaybackSource {
     let url: URL

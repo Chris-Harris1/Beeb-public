@@ -43,6 +43,13 @@ struct ProgrammeCard: View {
                             .background(Color(red: 0.12, green: 0.55, blue: 0.27), in: Capsule()).padding(10)
                     }
                 }
+                .overlay(alignment: .topTrailing) {
+                    if programme.leavingSoon, progress?.completed != true {
+                        Text("LEAVING SOON").font(.system(size: 17, weight: .bold))
+                            .padding(.horizontal, 10).padding(.vertical, 5).foregroundStyle(.black)
+                            .background(Color.orange, in: Capsule()).padding(10)
+                    }
+                }
                 .overlay(alignment: .bottom) {
                     if let progress, !progress.completed, progress.fraction > 0.02 {
                         GeometryReader { geometry in
@@ -57,6 +64,10 @@ struct ProgrammeCard: View {
                 .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
             Text(programme.episodeSubtitle ?? programme.title).font(.system(size: 28, weight: .semibold)).lineLimit(1)
                 .foregroundStyle(focused ? Color.white : Color.white.opacity(0.75)).padding(.top, 8)
+            let meta = programme.metadataLine
+            if !meta.isEmpty {
+                Text(meta).font(.system(size: 20)).foregroundStyle(programme.leavingSoon ? Color.orange : Color.secondary).lineLimit(1)
+            }
             Text(programme.summary).font(.system(size: 22)).foregroundStyle(.secondary).lineLimit(2)
                 .frame(maxWidth: .infinity, minHeight: 56, maxHeight: 56, alignment: .topLeading)
                 .opacity(focused ? 1 : 0)
@@ -88,8 +99,18 @@ struct DetailView: View {
                 }
                 HStack(spacing: 16) {
                     if details.uhdListed == true { UHDListedBadge(hdr: details.hdrListed == true) }
-                    if let duration = details.durationText, !duration.isEmpty {
+                    if let duration = details.durationText ?? programme.durationText, !duration.isEmpty {
                         Label(duration, systemImage: "clock").font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let channel = show?.channel, !channel.isEmpty {
+                        Label(channel, systemImage: "tv").font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let aired = Programme.parseDate(details.firstBroadcastDateTime ?? programme.firstBroadcastDateTime) {
+                        Label("First shown \(aired.formatted(date: .abbreviated, time: .omitted))", systemImage: "calendar").font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let until = details.availableUntil ?? programme.availableUntil, until.timeIntervalSinceNow < 365 * 86400 {
+                        Label("Available until \(until.formatted(date: .abbreviated, time: .omitted))", systemImage: "hourglass")
+                            .font(.callout).foregroundStyle((details.leavingSoon || programme.leavingSoon) ? Color.orange : Color.secondary)
                     }
                 }
                 // medium synopsis, inline More/Less for the long one fetched on open.
@@ -131,7 +152,6 @@ struct DetailView: View {
                     }
                     if playback.loading { Button("Cancel") { playback.stop() } }
                     if let show { ProgrammeBookmarkButton(show: show, library: library) }
-                    Button("Close") { dismiss() }
                 }.buttonStyle(OutlinedActionButtonStyle()).padding(.top, 12)
             }.frame(maxWidth: .infinity, alignment: .leading)
             ProgrammeThumbnail(url: details.image ?? programme.image, uhd: false)
