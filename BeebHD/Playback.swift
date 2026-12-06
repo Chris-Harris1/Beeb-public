@@ -31,6 +31,13 @@ import CoreMedia
     private var additionalOperation: Task<Void,Never>?
     private var liveUHD: LiveUHDPlaybackAccess?
     @Published var activeSkip: SkipMarker?
+    /// The next episode, offered in the last 30 seconds and after the end ("Up Next").
+    @Published private(set) var upNext: CatalogueEpisode?
+    /// Seconds left before the next episode starts by itself (nil: no countdown running).
+    @Published private(set) var upNextCountdown: Int?
+    private var upNextTask: Task<Void, Never>?
+    /// Settings > Autoplay next episode (default on).
+    static var autoplayNext: Bool { UserDefaults.standard.object(forKey: "autoplayNextEpisode") as? Bool ?? true }
     private var skipMarkers = [SkipMarker]()
     private var extrasTasks = [Task<Void, Never>]()
     private var liveSubtitles: LiveSubtitlePlaybackAccess?
@@ -295,6 +302,7 @@ import CoreMedia
                     Task { @MainActor [weak self] in
                         guard let self, self.generation == id else { return }
                         self.checkpoint(ended: true)
+                        self.episodeEnded()
                     }
                 }
                 status = "Starting playback…"
@@ -366,6 +374,38 @@ import CoreMedia
     func updateTimedControls(at time: Double) {
         let marker = skipMarkers.first { $0.contains(time) }
         if activeSkip != marker { activeSkip = marker }
+        // Up Next: the following episode is offered in the last 30 seconds of an on-demand episode.
+        var offer: CatalogueEpisode?
+        if !isLive, let next = tracking?.next, let duration = player.currentItem?.duration.seconds,
+           duration.isFinite, duration > 120, time.isFinite, time >= duration - 30 { offer = next }
+        if upNextCountdown == nil, upNext?.id != offer?.id { upNext = offer }
+    }
+    /// The episode finished: count down 10 seconds, then play the next one (unless autoplay is off).
+    private func episodeEnded() {
+        guard !isLive, let next = tracking?.next else { return }
+        upNext = next
+        guard Self.autoplayNext else { return }
+        upNextTask?.cancel()
+        upNextCountdown = 10
+        upNextTask = Task { [weak self] in
+            for left in stride(from: 9, through: 0, by: -1) {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                guard let model = self, !Task.isCancelled, model.upNextCountdown != nil else { return }
+                model.upNextCountdown = left
+            }
+            guard let model = self, !Task.isCancelled, model.upNextCountdown == 0 else { return }
+            model.playNext()
+        }
+    }
+    /// Stop the countdown but keep the Next episode button.
+    func cancelUpNext() {
+        upNextTask?.cancel(); upNextTask = nil; upNextCountdown = nil
+    }
+    func playNext() {
+        guard let tracking, let next = upNext ?? tracking.next else { return }
+        let history = tracking.history, show = tracking.show
+        cancelUpNext(); upNext = nil
+        start(next.programme, history: history, show: show) {}
     }
     func skip(_ marker: SkipMarker) {
         guard marker == activeSkip, marker.contains(player.currentTime().seconds) else { return }
@@ -387,6 +427,7 @@ import CoreMedia
         extrasTasks.forEach { $0.cancel() }; extrasTasks = []
         if let clockObserver { player.removeTimeObserver(clockObserver) }; clockObserver = nil
         skipMarkers = []; activeSkip = nil
+        upNextTask?.cancel(); upNextTask = nil; upNextCountdown = nil; upNext = nil
         if let endedObserver { NotificationCenter.default.removeObserver(endedObserver) }; endedObserver = nil
         if let failedToEndObserver { NotificationCenter.default.removeObserver(failedToEndObserver) }; failedToEndObserver = nil
         generation = UUID(); operation?.cancel(); monitor?.cancel(); operation = nil; monitor = nil
@@ -448,11 +489,24 @@ struct NativePlayer: UIViewControllerRepresentable {
         context.coordinator.badge.configure(quality: model.qualityBadge, title: model.displayTitle, subtitle: subtitle, isLive: model.isLive)
         context.coordinator.close = closeScreen
         container.exitPlayer = closeScreen
-        if context.coordinator.marker != model.activeSkip {
+        // Skip intro/recap takes priority; otherwise Up Next (with the autoplay countdown and a Cancel).
+        let actionsKey = model.activeSkip.map { "skip:\($0.title):\($0.start)" }
+            ?? model.upNext.map { "next:\($0.id):\(model.upNextCountdown.map(String.init) ?? "-")" } ?? ""
+        if context.coordinator.actionsKey != actionsKey {
+            context.coordinator.actionsKey = actionsKey
             context.coordinator.marker = model.activeSkip
-            controller.contextualActions = model.activeSkip.map { marker in
-                [UIAction(title: marker.title) { [weak model] _ in Task { @MainActor in model?.skip(marker) } }]
-            } ?? []
+            if let marker = model.activeSkip {
+                controller.contextualActions = [UIAction(title: marker.title) { [weak model] _ in Task { @MainActor in model?.skip(marker) } }]
+            } else if model.upNext != nil {
+                let title = model.upNextCountdown.map { "Next episode in \($0)" } ?? "Next episode"
+                var actions = [UIAction(title: title, image: UIImage(systemName: "forward.end.fill")) { [weak model] _ in Task { @MainActor in model?.playNext() } }]
+                if model.upNextCountdown != nil {
+                    actions.append(UIAction(title: "Cancel") { [weak model] _ in Task { @MainActor in model?.cancelUpNext() } })
+                }
+                controller.contextualActions = actions
+            } else {
+                controller.contextualActions = []
+            }
         }
     }
     @MainActor final class Coordinator: NSObject, @preconcurrency AVPlayerViewControllerDelegate {
@@ -466,6 +520,7 @@ struct NativePlayer: UIViewControllerRepresentable {
             coordinator.addCoordinatedAnimations({ self.badge.alpha = showTitle ? 1 : 0 }, completion: nil)
         }
         var marker: SkipMarker?
+        var actionsKey = ""
         var close: (() -> Void)?
         func playerViewControllerShouldDismiss(_ playerViewController: AVPlayerViewController) -> Bool {
             // AVKit consumes Back to close Info/controls first. It asks for dismissal

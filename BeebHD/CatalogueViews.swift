@@ -1198,6 +1198,7 @@ struct SettingsView: View {
     @ObservedObject var catalogue: CatalogueStore
     @AppStorage("display4KUHDCategory") private var display4KUHDCategory = true
     @AppStorage("offerLiveFromStart") private var offerLiveFromStart = false
+    @AppStorage("autoplayNextEpisode") private var autoplayNextEpisode = true
     @AppStorage("homescreenLayout") private var homescreenLayout = "Modern"
     @AppStorage("modernNavigation") private var modernNavigation = "Sidebar"
     @AppStorage("bbcOneRegion") private var bbcOne = "bbc_one_london"
@@ -1304,6 +1305,9 @@ struct SettingsView: View {
                     .onChange(of: topShelfSource) { _, _ in TVTopShelfContentProvider.topShelfContentDidChange() }
                 Toggle("Offer watch from start for live TV", isOn: $offerLiveFromStart)
                 Text("When on, opening a channel part-way through a programme asks whether to watch from the start or live. When off, live TV always starts live. You can also jump back with Watch from start in the player.")
+                    .font(.system(size: 22)).foregroundStyle(.secondary)
+                Toggle("Autoplay next episode", isOn: $autoplayNextEpisode)
+                Text("When on, the next episode starts 10 seconds after one finishes (press Cancel to stay). A Next episode button appears in the last 30 seconds either way.")
                     .font(.system(size: 22)).foregroundStyle(.secondary)
                 Toggle("Display 4K UHD category", isOn: $display4KUHDCategory)
                     .accessibilityIdentifier("Display4KUHDCategoryToggle").rememberSidebarFocus()
