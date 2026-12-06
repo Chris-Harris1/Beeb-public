@@ -240,11 +240,15 @@ import CoreMedia
             }
         }
     }
+    private var infoDeferred = false
     private func applyInfo(to item: AVPlayerItem) {
         // Title, subtitle and artwork feed Now Playing (the iPhone remote's tile) through AVKit.
         // Never a description: device crash reports show AVKit's built-in expanding text renderer
         // looping while measuring even short synopses. The synopsis is shown by our bounded Info card.
         #if !os(macOS)
+        // Changing externalMetadata while the item is still starting held back the first frame by 1-3 s
+        // (Stats "play" phase), so wait until the picture is moving; the start-up watcher applies it then.
+        if starting { infoDeferred = true; return }
         func entry(_ identifier: AVMetadataIdentifier, _ value: NSCopying & NSObjectProtocol, dataType: String? = nil) -> AVMetadataItem {
             let item = AVMutableMetadataItem()
             item.identifier = identifier; item.value = value; item.extendedLanguageTag = "und"
@@ -335,11 +339,14 @@ import CoreMedia
                     for _ in 0..<1200 {
                         guard let self, self.generation == id else { return }
                         if item.status == .readyToPlay { PlaybackStartup.mark("ready") }
-                        if item.status == .readyToPlay, self.player.timeControlStatus == .playing { PlaybackStartup.mark("play"); self.starting = false; return }
+                        if item.status == .readyToPlay, self.player.timeControlStatus == .playing { PlaybackStartup.mark("play"); self.starting = false
+                            if self.infoDeferred { self.infoDeferred = false; self.applyInfo(to: item) }
+                            return }
                         if item.status == .failed { self.starting = false; return }
                         do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
                     }
-                    if let self, self.generation == id { self.starting = false }
+                    if let self, self.generation == id { self.starting = false
+                        if self.infoDeferred { self.infoDeferred = false; self.applyInfo(to: item) } }
                 }
                 applyInfo(to: item)
                 failedToEndObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] notification in
@@ -546,7 +553,7 @@ import CoreMedia
         uhdAccess.stop()
         PlaybackActivity.active = false
         isLive = false; infoProgramme = nil; infoArtwork = nil
-        player.pause(); player.replaceCurrentItem(with: nil); loading = false; starting = false; qualityBadge = nil
+        player.pause(); player.replaceCurrentItem(with: nil); loading = false; starting = false; infoDeferred = false; qualityBadge = nil
     }
     // MARK: Returning from the background
     // Subtitled, live-subtitled and UHD playback is served by a LocalHLSServer on 127.0.0.1. tvOS tears down the
