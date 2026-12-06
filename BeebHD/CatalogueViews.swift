@@ -1519,14 +1519,31 @@ struct KidsHomeView: View {
     @ObservedObject var catalogue: CatalogueStore
     @ObservedObject var library: Library
     private struct Row: Identifiable { let id: String; let title: String; let shows: [CatalogueShow] }
+    private struct EpisodeRow: Identifiable { let id: String; let title: String; let episodes: [CatalogueEpisode] }
     @State private var rows: [Row] = []
+    @State private var highlights: [EpisodeRow] = []
+    @State private var detail: Programme?
     @State private var error: String?
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 36) {
                 ContinueWatchingRow(catalogue: catalogue, library: library)
-                if rows.isEmpty && error == nil { ProgressView("Getting CBeebies and CBBC…") }
+                if rows.isEmpty && highlights.isEmpty && error == nil { ProgressView("Getting CBeebies and CBBC…") }
                 if let error { Text(error).foregroundStyle(.orange) }
+                // The channels' own featured rows first (what the BBC is promoting today), then A-Z programmes.
+                ForEach(highlights) { row in
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(row.title).font(.system(size: 36, weight: .bold))
+                        ScrollView(.horizontal) {
+                            LazyHStack(alignment: .top, spacing: 36) {
+                                ForEach(row.episodes) { episode in
+                                    Button { detail = episode.programme } label: { GuideCard(programme: episode.programme, width: 400) }
+                                        .buttonStyle(ProgrammeCardStyle())
+                                }
+                            }.padding(.vertical, 24).padding(.horizontal, 8)
+                        }.scrollClipDisabled()
+                    }.focusSection()
+                }
                 ForEach(rows) { row in
                     VStack(alignment: .leading, spacing: 12) {
                         Text(row.title).font(.system(size: 36, weight: .bold))
@@ -1542,15 +1559,31 @@ struct KidsHomeView: View {
                     }.focusSection()
                 }
             }.padding(60)
-        }.task {
+        }
+        .sheet(item: $detail) { DetailView(programme: $0, library: library) }
+        .task {
+            // Featured rows from both channels (episodes with guidance are never shown on a kids profile).
+            async let cbeebies = ChannelGuideAPI.load("cbeebies")
+            async let cbbc = ChannelGuideAPI.load("cbbc")
+            var featured: [EpisodeRow] = []
+            for (name, guide) in [("CBeebies", await cbeebies), ("CBBC", await cbbc)] {
+                let clean = { (list: [CatalogueEpisode]) in list.filter { ($0.programme.guidance ?? "").isEmpty } }
+                let top = clean(guide.featured)
+                if !top.isEmpty { featured.append(EpisodeRow(id: name + "-featured", title: "Featured on \(name)", episodes: top)) }
+                for row in guide.rows {
+                    let episodes = clean(row.episodes)
+                    if !episodes.isEmpty { featured.append(EpisodeRow(id: name + "-" + row.id, title: "\(name): \(row.title)", episodes: episodes)) }
+                }
+            }
+            highlights = featured
             var loaded: [Row] = []
-            for (id, title) in [("cbeebies", "CBeebies"), ("cbbc", "CBBC")] {
+            for (id, title) in [("cbeebies", "CBeebies A–Z"), ("cbbc", "CBBC A–Z")] {
                 if let page = try? await DiscoveryAPI().page(category: id, page: 1), !page.shows.isEmpty {
                     loaded.append(Row(id: id, title: title, shows: page.shows))
                 }
             }
             rows = loaded
-            if loaded.isEmpty { error = "CBeebies and CBBC programmes couldn't be loaded. Try again later." }
+            if loaded.isEmpty && featured.isEmpty { error = "CBeebies and CBBC programmes couldn't be loaded. Try again later." }
         }
     }
 }

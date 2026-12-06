@@ -88,7 +88,7 @@ struct DiscoveryAPI {
         // Use BBC's actual popularity ordering, ahead of other discovery rows.
         rows = rows.filter { $0.id == "popular" } + rows.filter { $0.id != "popular" && $0.id != "hero" }
         guard !rows.isEmpty else { throw BBCError.message("BBC returned no homepage programmes.") }
-        return HomeFeed(features: Array((latest.isEmpty ? hero : latest).prefix(8)), rows: Array(rows.prefix(10)))
+        return HomeFeed(features: Array((latest.isEmpty ? hero : latest).prefix(8)), rows: Array(rows.prefix(16)))   // rows are lazy
     }
     func homepage() async throws -> HomeFeed {
         try Self.home(await fetch(URL(string: "https://www.bbc.co.uk/iplayer")!))
