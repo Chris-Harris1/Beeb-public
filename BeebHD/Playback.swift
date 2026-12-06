@@ -282,7 +282,6 @@ import CoreMedia
                 guard id == generation else { return }
                 PlaybackStartup.mark("resolve")
                 #if os(tvOS)
-                status = "Matching your TV's frame rate…"
                 await DisplayMatcher.shared.prepare(for: source)
                 try Task.checkCancellation()
                 guard id == generation else { return }
