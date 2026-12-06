@@ -14,16 +14,31 @@ struct ContinueWatchingRow: View {
     @ObservedObject var library: Library
     @StateObject private var state = ContinueState()
     @StateObject private var playback = PlaybackModel()
+    /// Finished films/one-offs have nothing left to continue, and a finished episode with no known next one is
+    /// kept for 14 days (a new episode may appear), then hidden. Records stay in history (resume points, sync).
+    private var visibleRecords: [WatchRecord] {
+        let now = Date()
+        return history.records.filter { record in
+            guard record.completed, record.nextEpisode == nil else { return true }
+            if record.show?.singleEpisode == true { return false }
+            return now.timeIntervalSince(record.updatedAt) < 14 * 86400
+        }
+    }
     var body: some View {
-        if !history.records.isEmpty {
+        if !visibleRecords.isEmpty {
             VStack(alignment: .leading, spacing: 18) {
-                Text("Continue Watching").font(.title2).bold()
-                if state.preparing || playback.loading { ProgressView("Getting your episode…") }
+                HStack(spacing: 20) {   // progress beside the title, so the row doesn't jump down
+                    Text("Continue Watching").font(.title2).bold()
+                    if state.preparing || playback.loading {
+                        ProgressView()
+                        Text("Getting your episode…").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
                 if let error = state.error ?? playback.error { Text(error).font(.callout).foregroundStyle(.orange) }
                 if let warning = history.warning { Text(warning).font(.callout).foregroundStyle(.orange) }
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 28) {
-                        ForEach(history.records) { record in
+                        ForEach(visibleRecords) { record in
                             Button { open(record) } label: { ContinueCard(record: record).frame(width: 390) }
                                 .buttonStyle(ProgrammeCardStyle()).disabled(state.preparing || playback.loading).rememberSidebarFocus()
                                 .contextMenu { Button("Remove from Continue Watching") { history.remove(record.id) } }
