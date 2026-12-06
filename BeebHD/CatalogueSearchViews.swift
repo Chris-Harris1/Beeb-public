@@ -34,52 +34,77 @@ struct UHDCategoryView: View {
 
 private struct SearchRequest: Hashable { let query: String; let revision: Int }
 
+/// The last few searches, kept on this Apple TV only.
+enum RecentSearches {
+    private static let key = "BeebRecentSearches"
+    static func load() -> [String] { UserDefaults.standard.stringArray(forKey: key) ?? [] }
+    static func add(_ raw: String) {
+        let term = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard term.count >= 2 else { return }
+        var list = load().filter { $0.caseInsensitiveCompare(term) != .orderedSame }
+        list.insert(term, at: 0)
+        UserDefaults.standard.set(Array(list.prefix(8)), forKey: key)
+    }
+    static func clear() { UserDefaults.standard.removeObject(forKey: key) }
+}
+
 struct CatalogueSearchView: View {
     @ObservedObject var index: CatalogueIndexStore
     @ObservedObject var catalogue: CatalogueStore
     @ObservedObject var library: Library
     @Environment(\.scenePhase) private var phase
     @State private var query = ""
-    @State private var page = 1
     @State private var results: [CatalogueShow] = []
     @State private var searching = false
-    private var pages: Int { max(1, (results.count + 29) / 30) }
+    @State private var recent: [String] = RecentSearches.load()
+    private var popular: HomeRow? {
+        let rows = catalogue.home?.rows ?? []
+        return rows.first { $0.title.localizedCaseInsensitiveContains("popular") } ?? rows.first
+    }
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
                 if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    HStack(spacing: 24) {
-                        Text("\(results.count) \(results.count == 1 ? "result" : "results")").font(.title3)
-                        Spacer()
-                        if pages > 1 {
-                            Button("Previous") { page -= 1 }.disabled(page <= 1).rememberSidebarFocus()
-                            Text("\(min(page, pages)) / \(pages)")
-                            Button("Next") { page += 1 }.disabled(page >= pages).rememberSidebarFocus()
-                        }
-                    }
+                    Text("\(results.count) \(results.count == 1 ? "result" : "results")").font(.title3)
+                    // The index is local, so one lazy grid instead of 30-at-a-time pages.
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 330), spacing: 28)], spacing: 30) {
-                        ForEach(Array(results.dropFirst((min(page, pages) - 1) * 30).prefix(30))) { show in
+                        ForEach(results) { show in
                             NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show) }.buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus()
                         }
                     }
                     if searching { ProgressView("Searching…") }
                     else if results.isEmpty { Text("No results.") }
-                    if pages > 1 {   // pager at the bottom too
-                        HStack(spacing: 24) {
-                            Spacer()
-                            Button("Previous") { page -= 1 }.disabled(page <= 1)
-                            Text("\(min(page, pages)) / \(pages)")
-                            Button("Next") { page += 1 }.disabled(page >= pages)
-                        }.padding(.top, 20)
+                } else {
+                    // Empty search: recent searches and what's popular.
+                    if !recent.isEmpty {
+                        Text("Recent searches").font(.title3).bold()
+                        ScrollView(.horizontal) {
+                            HStack(spacing: 20) {
+                                ForEach(recent, id: \.self) { term in
+                                    Button(term) { query = term }.rememberSidebarFocus()
+                                }
+                                Button("Clear", systemImage: "xmark") { RecentSearches.clear(); recent = [] }.rememberSidebarFocus()
+                            }.padding(.vertical, 20).padding(.horizontal, 8)
+                        }.scrollClipDisabled().focusSection()
+                    }
+                    if let popular, !popular.shows.isEmpty {
+                        Text(popular.title).font(.title3).bold()
+                        ScrollView(.horizontal) {
+                            LazyHStack(spacing: 28) {
+                                ForEach(popular.shows) { show in
+                                    NavigationLink { CatalogueShowView(show: show, catalogue: catalogue, library: library) } label: { ShowCard(show: show).frame(width: 380) }
+                                        .buttonStyle(ProgrammeCardStyle()).rememberSidebarFocus()
+                                }
+                            }.padding(.vertical, 20).padding(.horizontal, 8)
+                        }.scrollClipDisabled().focusSection()
                     }
                 }
             }.padding(60)
         }
         .searchable(text: $query, prompt: "Search")
         .task(id: SearchRequest(query: query, revision: index.searchRevision)) {
-            page = 1
             guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                results = []; searching = false; return
+                results = []; searching = false; recent = RecentSearches.load(); return
             }
             searching = true
             do {
@@ -88,6 +113,11 @@ struct CatalogueSearchView: View {
                 let matches = try await index.search(query)
                 try Task.checkCancellation()
                 results = matches; searching = false
+                // Remember a search once it has settled (no typing for 2 s) and found something.
+                if !matches.isEmpty {
+                    try await Task.sleep(for: .seconds(2))
+                    RecentSearches.add(query)
+                }
             } catch { if !Task.isCancelled { searching = false } }
         }
         #if DEBUG
