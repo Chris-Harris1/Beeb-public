@@ -66,11 +66,74 @@ enum EpisodeSequence {
             return a.offset < b.offset
         }.map(\.episode)
     }
-    static func orderedSeries(_ series: [CatalogueSeries]) -> [CatalogueSeries] {
-        let keyed = series.enumerated().map { (series: $0.element, season: $0.element.episodes.first.flatMap(season), offset: $0.offset) }
-        return keyed.sorted { a, b in
-            if let x = a.season, let y = b.season, x != y { return x < y }
-            return a.offset < b.offset
+    private static let titleYearPattern = try! NSRegularExpression(pattern: "^\\s*((?:19|20)\\d{2})(?!\\d)")
+    private static let extrasPattern = try! NSRegularExpression(
+        pattern: "\\b(?:extras?|specials?|clips?|bonus|behind the scenes|highlights?|compilations?|trailers?|previews?|unseen|best of|shorts?)\\b",
+        options: .caseInsensitive)
+    /// BBC can send several separate groups with the same title (Strictly: four "Series 24 Extras" slices).
+    /// Groups with the same display title become one, keeping the first group's id and dropping repeated episodes.
+    static func mergedSeries(_ series: [CatalogueSeries]) -> [CatalogueSeries] {
+        var order = [String](), merged = [String: CatalogueSeries](), seen = [String: Set<String>]()
+        for group in series {
+            let key = group.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var ids = seen[key] ?? []
+            let added = group.episodes.filter { ids.insert($0.id).inserted }
+            seen[key] = ids
+            if let existing = merged[key] {
+                merged[key] = CatalogueSeries(id: existing.id, title: existing.title, episodes: existing.episodes + added)
+            } else {
+                order.append(key)
+                merged[key] = CatalogueSeries(id: group.id, title: group.title, episodes: added)
+            }
+        }
+        return order.compactMap { merged[$0] }
+    }
+    /// "Series 24", "Series 24 Extras", "2026: …"; else the series most of the group's episode subtitles name.
+    private static func seriesNumber(_ group: CatalogueSeries) -> Int? {
+        if let n = number(group.title, seasonPattern) ?? number(group.title, titleYearPattern) { return n }
+        var counts = [Int: Int]()
+        for episode in group.episodes { if let n = number(episode.subtitle, seasonPattern) { counts[n, default: 0] += 1 } }
+        return counts.max { ($0.value, $0.key) < ($1.value, $1.key) }?.key
+    }
+    /// Programme-page series tabs, with same-titled groups merged. Numbered series run oldest first (or newest
+    /// first), each followed by its extras, specials and clips; an unnumbered group joins the series broadcast
+    /// nearest to it (within six weeks). Groups that can't be tied to a series go at the end, by date.
+    static func orderedSeries(_ series: [CatalogueSeries], newestFirst: Bool = false) -> [CatalogueSeries] {
+        let groups = mergedSeries(series)
+        struct Key { let series: CatalogueSeries; var number: Int?; var extra: Bool; let first: Date?; let last: Date?; let offset: Int }
+        var keys = groups.enumerated().map { offset, group -> Key in
+            let dates = group.episodes.compactMap(date)
+            let title = group.title
+            let extra = extrasPattern.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)) != nil
+            return Key(series: group, number: seriesNumber(group), extra: extra, first: dates.min(), last: dates.max(), offset: offset)
+        }
+        let spans = keys.compactMap { key -> (Int, Date, Date)? in
+            guard !key.extra, let n = key.number, let first = key.first, let last = key.last else { return nil }
+            return (n, first, last)
+        }
+        for index in keys.indices where keys[index].number == nil {
+            guard let first = keys[index].first, let last = keys[index].last else { continue }
+            let nearest = spans.map { n, start, end -> (Int, TimeInterval) in
+                (n, last < start ? start.timeIntervalSince(last) : first > end ? first.timeIntervalSince(end) : 0)
+            }.min { $0.1 < $1.1 }
+            if let nearest, nearest.1 <= 42 * 86400 { keys[index].number = nearest.0; keys[index].extra = true }
+        }
+        return keys.sorted { a, b in
+            switch (a.number, b.number) {
+            case let (x?, y?):
+                if x != y { return newestFirst ? x > y : x < y }
+                if a.extra != b.extra { return !a.extra }
+                return a.offset < b.offset
+            case (_?, nil): return true
+            case (nil, _?): return false
+            case (nil, nil):
+                switch (a.last, b.last) {
+                case let (x?, y?) where x != y: return newestFirst ? x > y : x < y
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: return a.offset < b.offset
+                }
+            }
         }.map(\.series)
     }
     static func next(after current: CatalogueEpisode, in show: CatalogueShow) -> CatalogueEpisode? {
