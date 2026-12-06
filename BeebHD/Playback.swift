@@ -13,6 +13,28 @@ import CoreMedia
     let resumePosition: Double
 }
 
+/// Start-up timings of the latest playback, shown on the Stats overlay ("Start-up" line). Diagnostic only.
+@MainActor enum PlaybackStartup {
+    private static var began = Date.distantPast
+    private(set) static var marks: [(name: String, at: Double)] = []
+    static func reset() { began = Date(); marks = [] }
+    /// Record a phase as finished now (seconds since the start request); each phase is recorded once.
+    static func mark(_ name: String) {
+        guard !marks.contains(where: { $0.name == name }) else { return }
+        marks.append((name, Date().timeIntervalSince(began)))
+    }
+    static var lines: [String] {
+        guard !marks.isEmpty else { return [] }
+        var previous = 0.0
+        let phases = marks.map { mark -> String in
+            defer { previous = mark.at }
+            return String(format: "%@ %.1f", mark.name, mark.at - previous)
+        }
+        let total = marks.first { $0.name == "play" }.map { String(format: "%.1f s", $0.at) } ?? "…"
+        return ["Start-up \(total): " + phases.prefix(3).joined(separator: " "),
+                "         " + phases.dropFirst(3).joined(separator: " ")]
+    }
+}
 @MainActor final class PlaybackModel: ObservableObject {
     @Published var loading = false
     @Published var status = "Ready to play."
@@ -233,6 +255,7 @@ import CoreMedia
     }
     private func begin(programme: Programme? = nil, tracking context: PlaybackTracking? = nil, title: String, subtitle: String, minimumHeight: Int, isLive: Bool = false, ready: @escaping () -> Void, resolve: @escaping () async throws -> PlaybackSource) {
         stop(); PlaybackActivity.active = true
+        PlaybackStartup.reset()
         self.isLive = isLive
         displayTitle = title; displaySubtitle = subtitle
         infoProgramme = programme; infoArtwork = nil
@@ -248,16 +271,27 @@ import CoreMedia
             do {
                 let source = try await resolve(); try Task.checkCancellation()
                 guard id == generation else { return }
+                PlaybackStartup.mark("resolve")
                 #if os(tvOS)
                 status = "Matching your TV's frame rate…"
                 await DisplayMatcher.shared.prepare(for: source)
                 try Task.checkCancellation()
                 guard id == generation else { return }
+                PlaybackStartup.mark("display")
                 #endif
                 let playbackURL = await nativeSubtitleURL(for: source)
                 try Task.checkCancellation()
                 guard id == generation else { return }
+                PlaybackStartup.mark("subs")
                 let item = AVPlayerItem(url: playbackURL)
+                Task { [weak self] in   // timings only: when the item is ready and when playback actually starts
+                    for _ in 0..<1200 {
+                        guard let self, self.generation == id else { return }
+                        if item.status == .readyToPlay { PlaybackStartup.mark("ready") }
+                        if item.status == .readyToPlay, self.player.timeControlStatus == .playing { PlaybackStartup.mark("play"); return }
+                        do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
+                    }
+                }
                 applyInfo(to: item)
                 failedToEndObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] notification in
                     let failure = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
@@ -1242,7 +1276,7 @@ struct ReviewPlaybackView: View {
             String(format: "Buffer   %.0f s ahead", ahead),
             "Frames   \(event.map { String($0.numberOfDroppedVideoFrames) } ?? "-") dropped  \(event.map { String($0.numberOfStalls) } ?? "-") stalls",
             "Audio    \(audioFormat)",
-        ]
+        ] + PlaybackStartup.lines
         label.text = "\n" + lines.map { "  " + $0 + "  " }.joined(separator: "\n") + "\n"
     }
 
