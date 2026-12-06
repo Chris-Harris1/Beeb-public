@@ -28,7 +28,7 @@ struct UHDCategoryView: View {
                 }
                 if shows.isEmpty && !index.loading { Text("No UHD listings are currently saved. Check for updates to retry.") }
             }.padding(60)
-        }
+        }.beebPageBackground()
     }
 }
 

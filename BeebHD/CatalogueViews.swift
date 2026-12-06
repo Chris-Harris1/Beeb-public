@@ -191,7 +191,7 @@ struct HomeView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                Color(red: 0.035, green: 0.015, blue: 0.055).ignoresSafeArea()
+                Color.beebBackground.ignoresSafeArea()
                 if tab == .home && modern && !profiles.kidsMode {
                     DiscoveryHome(catalogue: catalogue, library: library, state: homeState,
                                   header: navigationIcon, menuOpen: sidebarOpen,
@@ -309,15 +309,18 @@ private struct CinematicBackdrop: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                Color(red: 0.035, green: 0.015, blue: 0.055)
+                // Artwork on the page colour, masked so its left and bottom edges dissolve into it (no box edge),
+                // then a scrim of the same colour (never black) so the text area stays near-solid over light artwork.
+                Color.beebBackground
                 if let url {
                     AsyncImage(url: url) { image in
                         image.resizable().scaledToFit()
-                            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.22), .init(color: .black, location: 1)], startPoint: .leading, endPoint: .trailing))
+                            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .white, location: 0.4), .init(color: .white, location: 1)], startPoint: .leading, endPoint: .trailing))
+                            .mask(LinearGradient(stops: [.init(color: .white, location: 0), .init(color: .white, location: 0.55), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
                     } placeholder: { Color.clear }
                         .frame(width: geometry.size.width, height: geometry.size.height, alignment: .trailing)
-                    LinearGradient(stops: [.init(color: .black.opacity(0.88), location: 0), .init(color: .black.opacity(0.5), location: 0.38), .init(color: .clear, location: 0.78)], startPoint: .leading, endPoint: .trailing)
-                    LinearGradient(stops: [.init(color: .black.opacity(0.18), location: 0), .init(color: .clear, location: 0.3), .init(color: Color(red: 0.035, green: 0.015, blue: 0.055).opacity(0.9), location: 0.72), .init(color: Color(red: 0.035, green: 0.015, blue: 0.055), location: 1)], startPoint: .top, endPoint: .bottom)
+                    LinearGradient(stops: [.init(color: .beebBackground, location: 0), .init(color: .beebBackground.opacity(0.9), location: 0.4), .init(color: .beebBackground.opacity(0), location: 0.75)], startPoint: .leading, endPoint: .trailing)
+                    LinearGradient(stops: [.init(color: .beebBackground.opacity(0), location: 0.45), .init(color: .beebBackground.opacity(0.9), location: 0.85), .init(color: .beebBackground, location: 1)], startPoint: .top, endPoint: .bottom)
                 }
             }
         }.allowsHitTesting(false).accessibilityHidden(true)
@@ -458,7 +461,7 @@ struct DiscoveryHome<Header: View>: View {
                     .padding(.top, 34).padding(.bottom, 60)
                     .animation(.easeOut(duration: 0.2), value: menuOpen)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(red: 0.035, green: 0.015, blue: 0.055))
+                    .background(Color.beebBackground)
             }
         }.ignoresSafeArea().scrollClipDisabled()
         .task(id: state.scrollTopRequest) {
@@ -743,7 +746,7 @@ struct ProgrammePage: View {
                     Button("Retry") {Task {await page.next(category:category,letter:letter)}}
                 }
             }.padding(60)
-        }.background(Color(red: 0.035, green: 0.015, blue: 0.055).ignoresSafeArea())
+        }.beebPageBackground()
         .task {await page.next(category:category,letter:letter)}
         .onExitCommand { dismiss() }
     }
@@ -1010,7 +1013,8 @@ struct CatalogueShowView: View {
             // Land on the primary action (Start watching / Resume), as the Apple TV app and Netflix do; after
             // paging, sorting or choosing a series, land on the first episode shown.
             if watchTarget != nil && !gridFocusRequested { playButtonFocused = true } else { focusedEpisode = first }
-        }.sheet(item: $state.selection, onDismiss: { state.playOnOpen = false }) { DetailView(programme: $0, show: current, library: library, playImmediately: state.playOnOpen) }
+        }.beebPageBackground()
+        .sheet(item: $state.selection, onDismiss: { state.playOnOpen = false }) { DetailView(programme: $0, show: current, library: library, playImmediately: state.playOnOpen) }
         .onExitCommand { dismiss() }
     }
 }
@@ -1382,6 +1386,7 @@ private struct RegionSelectionView: View {
                 }.padding(.horizontal, 36).padding(.vertical, 20)
             }.scrollClipDisabled()
         }.padding(60)
+        .beebPageBackground()
         .onExitCommand { dismiss() }
     }
 }
@@ -1432,8 +1437,7 @@ struct WhoIsWatchingView: View {
             }.frame(maxWidth: 1400)
             if !required { Text("Press Back to keep \(store.currentProfile.name)").font(.system(size: 22)).foregroundStyle(.secondary) }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.opacity(0.55).ignoresSafeArea())
-        .background(.ultraThickMaterial)
+        .beebPageBackground()
         .defaultFocus($focused, store.current)
         .onExitCommand { if !required { dismiss() } }
         .interactiveDismissDisabled(required)
@@ -1500,8 +1504,7 @@ struct ProfileEditView: View {
                 Button("Cancel") { done() }
             }.buttonStyle(OutlinedActionButtonStyle())
         }.padding(90).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.black.opacity(0.55).ignoresSafeArea())
-        .background(.ultraThickMaterial)
+        .beebPageBackground()
         .onAppear {
             if let id = profileID { name = store.name(id); kids = store.profiles.first { $0.id == id }?.kids ?? false } else { nameFocused = true }
         }
@@ -1584,8 +1587,7 @@ struct PINPadView: View {
                 }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.opacity(0.55).ignoresSafeArea())
-        .background(.ultraThickMaterial)
+        .beebPageBackground()
         .onExitCommand { done(nil) }
     }
     private func press(_ key: String) {
@@ -1843,6 +1845,7 @@ struct FavouriteChannelsView: View {
                 }
             }.padding(.horizontal, 36).padding(.vertical, 20)
         }.scrollClipDisabled().padding(60)
+        .beebPageBackground()
         .onExitCommand(perform: moving == nil ? nil : { moving = nil })
     }
 }
