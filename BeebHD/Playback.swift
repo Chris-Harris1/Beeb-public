@@ -16,8 +16,6 @@ import CoreMedia
 @MainActor final class PlaybackModel: ObservableObject {
     @Published var loading = false
     @Published var status = "Ready to play."
-    /// One-off check (personal build): how the display rate was chosen. Shown over the player.
-    @Published var displayDiagnostic = ""
     @Published var error: String?
     @Published var qualityBadge: String?
     @Published var displayTitle = ""
@@ -245,7 +243,7 @@ import CoreMedia
                 guard id == generation else { return }
                 #if os(tvOS)
                 status = "Matching your TV's frame rate…"
-                await DisplayMatcher.shared.prepare(for: source, model: self)
+                await DisplayMatcher.shared.prepare(for: source)
                 try Task.checkCancellation()
                 guard id == generation else { return }
                 #endif
@@ -264,7 +262,7 @@ import CoreMedia
                 }
                 player.replaceCurrentItem(with: item)
                 #if os(tvOS)
-                DisplayMatcher.shared.confirm(item: item, model: self)
+                DisplayMatcher.shared.confirm(item: item)
                 #endif
                 if let programme { prepareInfo(programme: programme, versionID: source.versionID, item: item, generation: id) }
                 clockObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.2, preferredTimescale: 600), queue: .main) { [weak self] time in
@@ -438,7 +436,6 @@ struct NativePlayer: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ container: PlayerContainerViewController, context: Context) {
         let controller = container.playerController
-        container.showDiagnostic(model.displayDiagnostic)
         if model.isLive, !controller.speeds.isEmpty { controller.speeds = [] }
         container.configureMenus(isLive:model.isLive)
         container.chooseAdditional = { [weak model] stream in model?.switchAdditionalStream(stream) }
@@ -602,25 +599,6 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
         playerController.appliesPreferredDisplayCriteriaAutomatically = false
     }
 
-    // One-off check (personal build): show how the display rate was chosen.
-    private let diagnosticLabel = UILabel()
-    func showDiagnostic(_ text: String) {
-        guard isViewLoaded else { return }
-        if diagnosticLabel.superview == nil {
-            diagnosticLabel.numberOfLines = 0
-            diagnosticLabel.font = .monospacedSystemFont(ofSize: 20, weight: .regular)
-            diagnosticLabel.textColor = .yellow
-            diagnosticLabel.backgroundColor = UIColor.black.withAlphaComponent(0.7)
-            diagnosticLabel.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(diagnosticLabel)
-            NSLayoutConstraint.activate([diagnosticLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 60),
-                                         diagnosticLabel.topAnchor.constraint(equalTo: view.topAnchor, constant: 40),
-                                         diagnosticLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 1700)])
-        }
-        diagnosticLabel.text = text
-        diagnosticLabel.isHidden = text.isEmpty
-        view.bringSubviewToFront(diagnosticLabel)
-    }
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         gestureRecognizer !== backGesture && otherGestureRecognizer !== backGesture
     }
@@ -1011,16 +989,12 @@ struct ReviewPlaybackView: View {
         UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
     }
 
-    func prepare(for source: PlaybackSource, model: PlaybackModel) async {
+    func prepare(for source: PlaybackSource) async {
         confirmTask?.cancel()
-        guard let window, window.avDisplayManager.isDisplayCriteriaMatchingEnabled else {
-            model.displayDiagnostic = "Match Content is off: not switching"; return
-        }
-        var stated = source.frameRate.map { Float($0) }, origin = "BBC master playlist", line = source.variantInfo
-        if stated == nil, let found = await Self.statedRate(in: source.url) { stated = found.rate; origin = "stream playlist"; line = found.line }
-        let rate = stated.flatMap(Self.standardFrameRate) ?? 50
-        if stated == nil { origin = "assumed (UK)" }
-        model.displayDiagnostic = "FRAME-RATE stated: \(stated.map { String($0) } ?? "no")\nline: \((line ?? "-").prefix(170))\nbefore play: \(rate) Hz (\(origin))"
+        guard let window, window.avDisplayManager.isDisplayCriteriaMatchingEnabled else { return }
+        var stated = source.frameRate.map { Float($0) }
+        if stated == nil { stated = await Self.statedRate(in: source.url)?.rate }
+        let rate = stated.flatMap(Self.standardFrameRate) ?? 50   // BBC states FRAME-RATE in its master playlists
         guard let format = Self.format(height: source.requestedHeight ?? 1080, hlg: source.videoRange == "HLG") else { return }
         apply(AVDisplayCriteria(refreshRate: rate, formatDescription: format), rate: rate, in: window)
         // Hold playback until the TV has switched, so the opening seconds aren't lost behind a blank screen.
@@ -1029,12 +1003,11 @@ struct ReviewPlaybackView: View {
         while window.avDisplayManager.isDisplayModeSwitchInProgress, waited < 60 {
             try? await Task.sleep(nanoseconds: 100_000_000); waited += 1
         }
-        model.displayDiagnostic += String(format: "\nswitch finished after %.1f s", 0.3 + Double(waited) / 10)
     }
 
-    func confirm(item: AVPlayerItem, model: PlaybackModel) {
+    func confirm(item: AVPlayerItem) {
         confirmTask?.cancel()
-        confirmTask = Task { [weak self, weak model] in
+        confirmTask = Task { [weak self] in
             var previous: Float = 0
             for _ in 0..<60 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
@@ -1044,13 +1017,10 @@ struct ReviewPlaybackView: View {
                 defer { previous = fps }
                 // Start-up readings are meaningless (e.g. 10 fps): wait for two agreeing, plausible readings.
                 guard (20...65).contains(fps), abs(fps - previous) < 0.5, let measured = Self.standardFrameRate(fps) else { continue }
-                if let applied = self.appliedRate, Self.displayRate(applied) == Self.displayRate(measured) {
-                    model?.displayDiagnostic += "\nmeasured \(fps) fps: matches, no second switch"; return
-                }
+                if let applied = self.appliedRate, Self.displayRate(applied) == Self.displayRate(measured) { return }
                 guard let window = self.window, window.avDisplayManager.isDisplayCriteriaMatchingEnabled,
                       let format = try? await track.load(.formatDescriptions).first, !Task.isCancelled else { return }
                 self.apply(AVDisplayCriteria(refreshRate: measured, formatDescription: format), rate: measured, in: window)
-                model?.displayDiagnostic += "\nmeasured \(fps) fps: switched to \(measured) Hz"
                 return
             }
         }
