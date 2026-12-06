@@ -355,10 +355,17 @@ struct DiscoveryHome<Header: View>: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.beebOpenSidebar) private var openSidebar
     @FocusState private var bannerFocused: Bool
+    @FocusState private var heroSaveFocused: Bool
     @FocusState private var focusedCard: String?
+    @EnvironmentObject private var history: WatchHistory
     @State private var visible = false
     private var rotationKey: BannerRotationKey {
-        BannerRotationKey(index: state.banner, count: catalogue.home?.features.count ?? 0, paused: !visible || bannerFocused || menuOpen || phase != .active)
+        BannerRotationKey(index: state.banner, count: catalogue.home?.features.count ?? 0, paused: !visible || bannerFocused || heroSaveFocused || menuOpen || phase != .active)
+    }
+    /// "Resume" when an episode of the featured programme is part-watched, otherwise "Play".
+    private func heroLabel(_ feature: HomeFeature) -> String {
+        if let record = history.records.first(where: { $0.id == feature.show.id }), !record.completed { return "Resume" }
+        return "Play"
     }
     private var feature: HomeFeature? {
         guard let features = catalogue.home?.features, !features.isEmpty else { return nil }
@@ -380,17 +387,19 @@ struct DiscoveryHome<Header: View>: View {
                                 .foregroundStyle(.white.opacity(0.85)).frame(maxWidth: 950, alignment: .leading)
                             if feature.show.uhdListed == true { UHDListedBadge(hdr: false) }
                             HStack {
+                                // Plays straight away: resumes a part-watched episode, else the next or first episode
+                                // (or the programme itself when it is a single film/one-off).
                                 NavigationLink {
-                                    CatalogueShowView(show: feature.show, catalogue: catalogue, library: library)
+                                    CatalogueShowView(show: feature.show, catalogue: catalogue, library: library, autoPlay: true)
                                 } label: {
-                                    Label("Watch now", systemImage: "play.fill")
+                                    Label(heroLabel(feature), systemImage: "play.fill")
                                 }.buttonStyle(CinematicActionStyle()).focused($bannerFocused).disabled(menuOpen).padding(.top, 8)
                                     .onMoveCommand { direction in
                                         guard bannerFocused else { return }
                                         if direction == .left {
                                             if let openSidebar { openSidebar() } else { advanceBanner(by: -1) }
                                         }
-                                        if direction == .right { advanceBanner(by: 1) }
+                                        if direction == .right { heroSaveFocused = true }
                                         if direction == .up { bannerFocused = false; focusHeader() }
                                     }
                                     .accessibilityAdjustableAction { direction in
@@ -400,6 +409,25 @@ struct DiscoveryHome<Header: View>: View {
                                         @unknown default: break
                                         }
                                     }
+                                // Save sits right of Play; Right again moves to the next featured programme.
+                                ProgrammeBookmarkButton(show: feature.show, library: library)
+                                    .focused($heroSaveFocused).disabled(menuOpen).padding(.top, 8).padding(.leading, 20)
+                                    .onMoveCommand { direction in
+                                        guard heroSaveFocused else { return }
+                                        if direction == .right { advanceBanner(by: 1) }
+                                        if direction == .left { bannerFocused = true }
+                                        if direction == .up { heroSaveFocused = false; focusHeader() }
+                                    }
+                                let count = catalogue.home?.features.count ?? 0
+                                if count > 1 {   // page dots
+                                    let shown = min(state.banner, count - 1)
+                                    HStack(spacing: 10) {
+                                        ForEach(0..<count, id: \.self) { index in
+                                            Capsule().fill(.white.opacity(index == shown ? 0.95 : 0.35))
+                                                .frame(width: index == shown ? 28 : 10, height: 10)
+                                        }
+                                    }.padding(.top, 8).padding(.leading, 36).animation(.easeOut(duration: 0.2), value: shown)
+                                }
                                 Spacer(minLength: 0)
                             }.frame(maxWidth: .infinity, alignment: .leading).focusSection()
                             Spacer(minLength: 0)
@@ -473,7 +501,7 @@ struct DiscoveryHome<Header: View>: View {
         .task(id: rotationKey) {
             guard !rotationKey.paused, rotationKey.count > 1 else { return }
             do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
-            guard !Task.isCancelled, visible, !bannerFocused, !menuOpen, phase == .active else { return }
+            guard !Task.isCancelled, visible, !bannerFocused, !heroSaveFocused, !menuOpen, phase == .active else { return }
             withAnimation(.easeInOut(duration: 0.4)) { state.banner = (state.banner + 1) % rotationKey.count }
         }
     }
@@ -515,7 +543,7 @@ private struct ClassicDiscoveryHome: View {
                     if !feed.features.isEmpty {
                         let index = min(state.banner, feed.features.count - 1)
                         let feature = feed.features[index]
-                        NavigationLink { CatalogueShowView(show: feature.show, catalogue: catalogue, library: library) } label: {
+                        NavigationLink { CatalogueShowView(show: feature.show, catalogue: catalogue, library: library, autoPlay: true) } label: {
                             ZStack(alignment: .bottomLeading) {
                                 Color.clear.overlay {
                                     GeometryReader { geometry in
@@ -815,6 +843,10 @@ struct CatalogueShowView: View {
     @ObservedObject var catalogue: CatalogueStore
     @ObservedObject var library: Library
     var preferUHDSeries = false
+    /// Start playing the "watch target" (resume / next / first episode) as soon as the page has loaded:
+    /// used by the home hero's Play button.
+    var autoPlay = false
+    @State private var autoPlayDone = false
     @StateObject private var state = ShowState()
     @StateObject private var bookmarkFocus = BookmarkFocusDestination()
     @State private var episodeColumns = 5
@@ -930,6 +962,11 @@ struct CatalogueShowView: View {
                     state.seriesID = orderedSeries.last(where: { $0.episodes.contains { $0.programme.uhdListed == true } })?.id ?? ""
                 }
             } catch { if !Task.isCancelled && state.show == nil { state.error = error.localizedDescription } }
+            if autoPlay, !autoPlayDone, !Task.isCancelled, state.show != nil, let target = watchTarget {
+                autoPlayDone = true
+                state.playOnOpen = true
+                state.selection = target.programme
+            }
         }.defaultFocus($focusedEpisode, watchTarget == nil ? visibleEpisodes.first?.id : nil)
         .task(id: visibleEpisodes.first?.id) {
             guard let first = visibleEpisodes.first?.id else { return }
