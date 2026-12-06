@@ -515,7 +515,19 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
     func configureMenus(isLive: Bool) {
         guard liveMenus != isLive || playerController.transportBarCustomMenuItems.isEmpty else { return }
         liveMenus = isLive
-        playerController.transportBarCustomMenuItems = isLive ? [fromStartAction, liveAction, redAction, infoAction] : [infoAction]
+        applyMenuItems()
+    }
+    private func applyMenuItems() {
+        statsAction.state = statsOverlay.enabled ? .on : .off
+        playerController.transportBarCustomMenuItems = liveMenus ? [fromStartAction, liveAction, redAction, infoAction, statsAction]
+                                                                 : [infoAction, statsAction]
+    }
+    // Personal build: a toggleable stats panel for the video feed (remembered between programmes).
+    private let statsOverlay = PlaybackStatsOverlay()
+    lazy var statsAction = UIAction(title: "Stats", image: UIImage(systemName: "chart.bar.xaxis")) { [weak self] _ in
+        guard let self else { return }
+        self.statsOverlay.enabled.toggle()
+        self.applyMenuItems()
     }
     private func showAdditionalStreams() {
         guard liveMenus, presentedViewController == nil, !infoVisible else { return }
@@ -560,6 +572,7 @@ final class PlayerContainerViewController: UIViewController, UIGestureRecognizer
         view.addSubview(badge)
         NSLayoutConstraint.activate([badge.leadingAnchor.constraint(equalTo: view.leadingAnchor), badge.trailingAnchor.constraint(equalTo: view.trailingAnchor), badge.topAnchor.constraint(equalTo: view.topAnchor), badge.bottomAnchor.constraint(equalTo: view.bottomAnchor)])
         badge.align(with: playerController.unobscuredContentGuide)
+        statsOverlay.attach(to: view, player: { [weak self] in self?.playerController.player })
         addChild(infoController)
         view.addSubview(infoController.view)
         infoController.view.isHidden = true
@@ -983,6 +996,7 @@ struct ReviewPlaybackView: View {
 @MainActor final class DisplayMatcher {
     static let shared = DisplayMatcher()
     private var appliedRate: Float?
+    var requestedRate: Float? { appliedRate }
     private var confirmTask: Task<Void, Never>?
 
     private var window: UIWindow? {
@@ -1089,4 +1103,115 @@ struct ReviewPlaybackView: View {
         return format
     }
 }
+
+/// Personal build: a panel of live stats for the playing stream (toggled from the player's Stats menu button).
+@MainActor final class PlaybackStatsOverlay {
+    private static let key = "BeebStatsOverlay"
+    private let label = UILabel()
+    private weak var host: UIView?
+    private var player: () -> AVPlayer? = { nil }
+    private var timer: Task<Void, Never>?
+    private var formatItem: ObjectIdentifier?
+    private var videoFormat = "…", audioFormat = "…"
+
+    var enabled: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.key) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.key); update() }
+    }
+
+    func attach(to view: UIView, player: @escaping () -> AVPlayer?) {
+        host = view; self.player = player
+        label.numberOfLines = 0
+        label.font = .monospacedSystemFont(ofSize: 22, weight: .medium)
+        label.textColor = .white
+        label.backgroundColor = UIColor.black.withAlphaComponent(0.65)
+        label.layer.cornerRadius = 10; label.clipsToBounds = true
+        label.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(label)
+        NSLayoutConstraint.activate([label.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -60),
+                                     label.topAnchor.constraint(equalTo: view.topAnchor, constant: 40),
+                                     label.widthAnchor.constraint(lessThanOrEqualToConstant: 760)])
+        update()
+    }
+
+    private func update() {
+        label.isHidden = !enabled
+        timer?.cancel(); timer = nil
+        guard enabled else { return }
+        timer = Task { [weak self] in
+            while !Task.isCancelled, let self {
+                await self.refresh()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    private func refresh() async {
+        guard let host else { return }
+        host.bringSubviewToFront(label)
+        guard let player = player(), let item = player.currentItem else { label.text = "  No stream  "; return }
+        if formatItem != ObjectIdentifier(item) { formatItem = ObjectIdentifier(item); videoFormat = "…"; audioFormat = "…" }
+        let tracks = item.tracks
+        let video = tracks.first { $0.assetTrack?.mediaType == .video }
+        let audio = tracks.first { $0.assetTrack?.mediaType == .audio }
+        if videoFormat == "…", let track = video?.assetTrack, let f = try? await track.load(.formatDescriptions).first { videoFormat = Self.describeVideo(f) }
+        if audioFormat == "…", let track = audio?.assetTrack, let f = try? await track.load(.formatDescriptions).first { audioFormat = Self.describeAudio(f) }
+
+        let size = item.presentationSize
+        let h = Int(size.height.rounded()), w = Int(size.width.rounded())
+        let badge = PlaybackPolicy.badge(height: h, videoRange: nil) ?? "-"
+        let fps = video?.currentVideoFrameRate ?? 0
+        let manager = host.window?.avDisplayManager
+        let display = DisplayMatcher.shared.requestedRate.map { String(format: "%.3g Hz requested", $0) } ?? "device default"
+        let event = item.accessLog()?.events.last
+        func mbps(_ bits: Double?) -> String { guard let bits, bits > 0 else { return "-" }; return String(format: "%.1f Mb/s", bits / 1_000_000) }
+        let now = item.currentTime().seconds
+        let ahead = item.loadedTimeRanges.map(\.timeRangeValue).first { $0.start.seconds <= now && now <= $0.end.seconds }
+            .map { max(0, $0.end.seconds - now) } ?? 0
+        var variant = "-"
+        if let uri = event?.uri, let range = uri.range(of: "video=[0-9]+", options: .regularExpression) { variant = String(uri[range]) }
+        let lines = [
+            "Picture  \(w)x\(h) (\(badge))  \(fps > 0 ? String(format: "%.2f fps", fps) : "- fps")",
+            "Video    \(videoFormat)",
+            "Display  \(display)\(manager?.isDisplayModeSwitchInProgress == true ? ", switching…" : "")",
+            "         Match Content \(manager?.isDisplayCriteriaMatchingEnabled == true ? "on" : "off")",
+            "Variant  \(mbps(event?.indicatedBitrate)) advertised  \(variant)",
+            "Network  \(mbps(event?.observedBitrate)) throughput",
+            "Bitrate  \(mbps(event?.averageVideoBitrate)) video avg",
+            String(format: "Buffer   %.0f s ahead", ahead),
+            "Frames   \(event.map { String($0.numberOfDroppedVideoFrames) } ?? "-") dropped  \(event.map { String($0.numberOfStalls) } ?? "-") stalls",
+            "Audio    \(audioFormat)",
+        ]
+        label.text = "\n" + lines.map { "  " + $0 + "  " }.joined(separator: "\n") + "\n"
+    }
+
+    private static func fourCC(_ code: FourCharCode) -> String {
+        let bytes = [24, 16, 8, 0].map { UInt8((code >> $0) & 0xff) }
+        return String(bytes: bytes, encoding: .ascii)?.trimmingCharacters(in: .whitespaces) ?? "?"
+    }
+    static func describeVideo(_ f: CMFormatDescription) -> String {
+        let codec: String
+        switch CMFormatDescriptionGetMediaSubType(f) {
+        case kCMVideoCodecType_H264: codec = "H.264"
+        case kCMVideoCodecType_HEVC: codec = "HEVC"
+        default: codec = fourCC(CMFormatDescriptionGetMediaSubType(f))
+        }
+        let transfer = CMFormatDescriptionGetExtension(f, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+        let range = transfer == (kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG as String) ? "HLG"
+                  : transfer == (kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ as String) ? "PQ (HDR10)" : "SDR"
+        return "\(codec), \(range)"
+    }
+    static func describeAudio(_ f: CMFormatDescription) -> String {
+        guard let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(f)?.pointee else { return "-" }
+        let codec: String
+        switch asbd.mFormatID {
+        case kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2: codec = "AAC"
+        case kAudioFormatAC3: codec = "Dolby Digital"
+        case kAudioFormatEnhancedAC3: codec = "Dolby Digital Plus"
+        default: codec = fourCC(asbd.mFormatID)
+        }
+        return "\(codec), \(asbd.mChannelsPerFrame) ch, \(Int(asbd.mSampleRate / 1000)) kHz"
+    }
+}
 #endif
+
