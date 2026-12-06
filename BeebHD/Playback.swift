@@ -133,7 +133,7 @@ import CoreMedia
         if ProcessInfo.processInfo.environment["BEEB_TEST_FROM_START"] == "1" { startAtBeginning = true }
         #endif
         let wantsStart = startAtBeginning
-        begin(title: channel.current?.title ?? channel.title, subtitle: channel.title, minimumHeight: 0, isLive: true, ready: ready) {
+        begin(title: channel.current?.title ?? channel.title, subtitle: channel.title, minimumHeight: 0, isLive: true, artwork: channel.current?.image ?? selected.current?.image, ready: ready) {
             #if DEBUG
             if ProcessInfo.processInfo.environment["BEEB_LIVE_ROUTE_VALIDATE"] == "1", let raw = ProcessInfo.processInfo.environment["BEEB_PLAYER_URL"], let url = URL(string: raw) { return PlaybackSource(url: url, requested1080: false) }
             #endif
@@ -241,12 +241,37 @@ import CoreMedia
         }
     }
     private func applyInfo(to item: AVPlayerItem) {
-        // Keep AVKit's built-in expanding text renderer out of this path: device
-        // crash reports show it looping while measuring even short synopses.
-        // The same metadata is rendered by our bounded Info card.
+        // Title, subtitle and artwork feed Now Playing (the iPhone remote's tile) through AVKit.
+        // Never a description: device crash reports show AVKit's built-in expanding text renderer
+        // looping while measuring even short synopses. The synopsis is shown by our bounded Info card.
         #if !os(macOS)
-        if !item.externalMetadata.isEmpty { item.externalMetadata = [] }
+        func entry(_ identifier: AVMetadataIdentifier, _ value: NSCopying & NSObjectProtocol, dataType: String? = nil) -> AVMetadataItem {
+            let item = AVMutableMetadataItem()
+            item.identifier = identifier; item.value = value; item.extendedLanguageTag = "und"
+            if let dataType { item.dataType = dataType }
+            return item.copy() as! AVMetadataItem
+        }
+        var metadata = [AVMetadataItem]()
+        if !displayTitle.isEmpty { metadata.append(entry(.commonIdentifierTitle, displayTitle as NSString)) }
+        if !displaySubtitle.isEmpty, displaySubtitle != displayTitle { metadata.append(entry(.iTunesMetadataTrackSubTitle, displaySubtitle as NSString)) }
+        if let infoArtwork { metadata.append(entry(.commonIdentifierArtwork, infoArtwork as NSData, dataType: kCMMetadataBaseDataType_JPEG as String)) }
+        let current = item.externalMetadata.map { "\($0.identifier?.rawValue ?? "")=\(String(describing: $0.value))" }
+        if current != metadata.map({ "\($0.identifier?.rawValue ?? "")=\(String(describing: $0.value))" }) { item.externalMetadata = metadata }
         #endif
+    }
+    /// Fetch artwork for Info and Now Playing after the item exists, so it never delays start-up.
+    private func loadArtwork(from url: URL, item: AVPlayerItem, generation id: UUID) async {
+        guard url.scheme == "https" else { return }
+        do {
+            var request = URLRequest(url: url); request.timeoutInterval = 12
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard !Task.isCancelled, generation == id, player.currentItem === item,
+                  (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 8_000_000 else { return }
+            let jpeg = await Task.detached(priority: .utility) { PlaybackInfoArtwork.jpeg(from: data) }.value
+            guard let jpeg, !Task.isCancelled, generation == id, player.currentItem === item else { return }
+            infoArtwork = jpeg
+            applyInfo(to: item)
+        } catch { /* Artwork is optional and must never interrupt playback. */ }
     }
     private func prepareInfo(programme: Programme, versionID: String?, item: AVPlayerItem, generation id: UUID) {
         extrasTasks.append(Task { [weak self] in
@@ -265,20 +290,11 @@ import CoreMedia
             details.firstBroadcastDateTime = details.firstBroadcastDateTime ?? programme.firstBroadcastDateTime
             self.infoProgramme = details
             self.applyInfo(to: item)
-            guard let url = details.image ?? programme.image, url.scheme == "https" else { return }
-            do {
-                var request = URLRequest(url: url); request.timeoutInterval = 12
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard !Task.isCancelled, self.generation == id, self.player.currentItem === item,
-                      (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 8_000_000 else { return }
-                let jpeg = await Task.detached(priority: .utility) { PlaybackInfoArtwork.jpeg(from: data) }.value
-                guard let jpeg, !Task.isCancelled, self.generation == id, self.player.currentItem === item else { return }
-                self.infoArtwork = jpeg
-                self.applyInfo(to: item)
-            } catch { /* Artwork is optional and must never interrupt playback. */ }
+            guard let url = details.image ?? programme.image else { return }
+            await self.loadArtwork(from: url, item: item, generation: id)
         })
     }
-    private func begin(programme: Programme? = nil, tracking context: PlaybackTracking? = nil, title: String, subtitle: String, minimumHeight: Int, isLive: Bool = false, ready: @escaping () -> Void, resolve: @escaping () async throws -> PlaybackSource) {
+    private func begin(programme: Programme? = nil, tracking context: PlaybackTracking? = nil, title: String, subtitle: String, minimumHeight: Int, isLive: Bool = false, artwork: URL? = nil, ready: @escaping () -> Void, resolve: @escaping () async throws -> PlaybackSource) {
         stop(); PlaybackActivity.active = true
         PlaybackStartup.reset()
         if let version = programme?.version, !version.isEmpty {   // subtitles load in parallel with the stream lookup
@@ -345,6 +361,7 @@ import CoreMedia
                 DisplayMatcher.shared.confirm(item: item)
                 #endif
                 if let programme { prepareInfo(programme: programme, versionID: source.versionID, item: item, generation: id) }
+                else if let artwork { extrasTasks.append(Task { [weak self] in await self?.loadArtwork(from: artwork, item: item, generation: id) }) }
                 clockObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.2, preferredTimescale: 600), queue: .main) { [weak self] time in
                     Task { @MainActor [weak self] in
                         guard let self, self.generation == id else { return }
