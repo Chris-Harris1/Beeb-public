@@ -1054,7 +1054,7 @@ struct LiveView: View {
             }.padding(.horizontal, 60).padding(.vertical, 30)
         }.onChange(of: stripFocus) { _, id in if let id { selectedChannel = id } }
         .task(id: currentChannelID) {
-            guard let id = currentChannelID, guides[id] == nil else { return }
+            guard let id = currentChannelID, guides[id]?.stale ?? true else { return }
             guides[id] = await ChannelGuideAPI.load(id)
         }
     }
@@ -1560,6 +1560,9 @@ struct ChannelFeatured {
     struct Row: Identifiable { let id: String; let title: String; let episodes: [CatalogueEpisode] }
     var featured: [CatalogueEpisode] = []
     var rows: [Row] = []
+    var loadedAt = Date()
+    /// Highlights change through the day: reload when older than 30 minutes.
+    var stale: Bool { Date().timeIntervalSince(loadedAt) > 1800 }
 }
 enum ChannelGuideAPI {
     static func load(_ channelID: String) async -> ChannelFeatured {
@@ -1578,11 +1581,21 @@ enum ChannelGuideAPI {
             else if type.hasPrefix("group"), let id = element["id"] as? String, let title = element["title"] as? String,
                     id.range(of: "^[a-z0-9]+$", options: .regularExpression) != nil { groups.append((id, title)) }
         }
-        for (id, title) in groups.prefix(8) {
-            let items = ((await json("groups/\(id)/episodes?per_page=24"))?["group_episodes"] as? [String: Any])?["elements"] as? [[String: Any]] ?? []
-            let episodes = items.compactMap { try? CatalogueAPI.episode($0) }
-            if !episodes.isEmpty { guide.rows.append(.init(id: id, title: title, episodes: episodes)) }
+        // The groups are independent: fetch them together and keep BBC's order.
+        let rows = await withTaskGroup(of: (Int, ChannelFeatured.Row?).self) { tasks in
+            for (index, group) in groups.prefix(8).enumerated() {
+                tasks.addTask {
+                    let items = ((await json("groups/\(group.0)/episodes?per_page=24"))?["group_episodes"] as? [String: Any])?["elements"] as? [[String: Any]] ?? []
+                    let episodes = items.compactMap { try? CatalogueAPI.episode($0) }
+                    return (index, episodes.isEmpty ? nil : ChannelFeatured.Row(id: group.0, title: group.1, episodes: episodes))
+                }
+            }
+            var found = [(Int, ChannelFeatured.Row?)]()
+            for await value in tasks { found.append(value) }
+            return found.sorted { $0.0 < $1.0 }.compactMap(\.1)
         }
+        guide.rows = rows
+        guide.loadedAt = Date()
         return guide
     }
 }
@@ -1633,6 +1646,10 @@ struct OnNowCard: View {
             Text(channel.current?.title ?? channel.title).font(.system(size: 28, weight: .semibold)).lineLimit(1).padding(.top, 8)
             Text(channel.current.map { "Live until " + $0.end.formatted(date: .omitted, time: .shortened) } ?? "Watch live")
                 .font(.system(size: 21)).foregroundStyle(.secondary).lineLimit(1)
+            if let next = channel.next, let start = next.start {
+                Text("Next: \(next.title) at \(start.formatted(date: .omitted, time: .shortened))")
+                    .font(.system(size: 21)).foregroundStyle(.secondary).lineLimit(1)
+            }
         }.padding(14).frame(width: 640, alignment: .leading)
     }
 }

@@ -25,6 +25,8 @@ struct LiveChannel: Codable, Identifiable, Hashable {
     let id: String
     let title: String
     var current: LiveProgramme? = nil
+    /// The programme after the current one, for "Next: … at 21:00" on the Live page.
+    var next: LiveProgramme? = nil
 }
 struct DiscoveryAPI {
     let fetch: (URL) async throws -> Data
@@ -152,6 +154,21 @@ struct DiscoveryAPI {
         }
         return nil
     }
+    static func nextBroadcast(_ data: Data, now: Date = Date()) throws -> LiveProgramme? {
+        let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let values = (root?["broadcasts"] as? [String: Any])?["elements"] as? [[String: Any]] ?? []
+        let dates = ISO8601DateFormatter(); dates.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+        func date(_ raw: Any?) -> Date? { (raw as? String).flatMap { dates.date(from: $0) ?? plain.date(from: $0) } }
+        let upcoming = values.compactMap { broadcast -> LiveProgramme? in
+            guard let start = date(broadcast["scheduled_start"]), let end = date(broadcast["scheduled_end"]), start > now,
+                  broadcast["blanked"] as? Bool != true,
+                  let episode = broadcast["episode"] as? [String: Any], let title = episode["title"] as? String else { return nil }
+            return LiveProgramme(title: title, subtitle: episode["subtitle"] as? String ?? "",
+                                 image: CatalogueAPI.programmeImage(episode["images"]), end: end, start: start)
+        }
+        return upcoming.min { ($0.start ?? .distantFuture) < ($1.start ?? .distantFuture) }
+    }
     func nowPlaying(_ channels: [LiveChannel]) async -> [LiveChannel] {
         // Independent channel schedules; one unavailable feed must not hide other channels.
         await withTaskGroup(of: (Int, LiveChannel).self) { group in
@@ -160,7 +177,11 @@ struct DiscoveryAPI {
                     var result = channel
                     if let data = try? await fetch(URL(string: "https://ibl.api.bbc.co.uk/ibl/v1/channels/\(channel.id)/broadcasts?per_page=20")!) {
                         result.current = try? Self.currentBroadcast(data)
-                    } else if let current = result.current, current.end <= Date() { result.current = nil }
+                        result.next = try? Self.nextBroadcast(data)
+                    } else {
+                        if let current = result.current, current.end <= Date() { result.current = nil }
+                        if let next = result.next, (next.start ?? .distantPast) <= Date() { result.next = nil }
+                    }
                     return (index, result)
                 }
             }
