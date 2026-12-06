@@ -150,7 +150,8 @@ struct HomeView: View {
             VStack(spacing: 12) {
                 ForEach(visibleTabs.filter { $0 != .settings }, id: \.self) { menuItem($0) }
                 Spacer(minLength: 24)
-                Divider().overlay(.white.opacity(0.12))
+                // A plain 1-pt rule: it spans the panel's content width, so it keeps the same 18-pt inset as the rows on both sides.
+                Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
                 menuItem(.settings)
             }.padding(18).frame(width: 296, height: max(600, geometry.size.height - 196))
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28))
