@@ -58,6 +58,8 @@ import CoreMedia
     /// Seconds left before the next episode starts by itself (nil: no countdown running).
     @Published private(set) var upNextCountdown: Int?
     private var upNextTask: Task<Void, Never>?
+    /// Subtitle cues fetched while the stream is being resolved (nil result: fetch failed; fetch again later).
+    private var cuePrefetch: (version: String, task: Task<[SubtitleCue]?, Never>)?
     /// Settings > Autoplay next episode (default on).
     static var autoplayNext: Bool { UserDefaults.standard.object(forKey: "autoplayNextEpisode") as? Bool ?? true }
     private var skipMarkers = [SkipMarker]()
@@ -256,6 +258,10 @@ import CoreMedia
     private func begin(programme: Programme? = nil, tracking context: PlaybackTracking? = nil, title: String, subtitle: String, minimumHeight: Int, isLive: Bool = false, ready: @escaping () -> Void, resolve: @escaping () async throws -> PlaybackSource) {
         stop(); PlaybackActivity.active = true
         PlaybackStartup.reset()
+        if let version = programme?.version, !version.isEmpty {   // subtitles load in parallel with the stream lookup
+            let api = extrasAPI
+            cuePrefetch = (version, Task { try? await api.subtitles(versionID: version) })
+        }
         self.isLive = isLive
         displayTitle = title; displaySubtitle = subtitle
         infoProgramme = programme; infoArtwork = nil
@@ -377,7 +383,10 @@ import CoreMedia
         }
         guard let version = source.versionID else { return source.url }
         do {
-            let cues = try await extrasAPI.subtitles(versionID: version)
+            var prefetched: [SubtitleCue]?
+            if let cuePrefetch, cuePrefetch.version == version { prefetched = await cuePrefetch.task.value }
+            let cues: [SubtitleCue]
+            if let prefetched { cues = prefetched } else { cues = try await extrasAPI.subtitles(versionID: version) }
             guard !cues.isEmpty else { return source.url }
             let raw = try await BBCService().fetch(source.url)
             let master = String(decoding: raw, as: UTF8.self)
@@ -468,6 +477,7 @@ import CoreMedia
         if let clockObserver { player.removeTimeObserver(clockObserver) }; clockObserver = nil
         skipMarkers = []; activeSkip = nil
         upNextTask?.cancel(); upNextTask = nil; upNextCountdown = nil; upNext = nil
+        cuePrefetch?.task.cancel(); cuePrefetch = nil
         if let endedObserver { NotificationCenter.default.removeObserver(endedObserver) }; endedObserver = nil
         if let failedToEndObserver { NotificationCenter.default.removeObserver(failedToEndObserver) }; failedToEndObserver = nil
         generation = UUID(); operation?.cancel(); monitor?.cancel(); operation = nil; monitor = nil
