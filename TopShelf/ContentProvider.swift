@@ -25,7 +25,7 @@ final class ContentProvider: TVTopShelfContentProvider {
             item.imageShape = .hdtv
             item.displayAction = TVTopShelfAction(url: entry.displayURL); item.playAction = TVTopShelfAction(url: entry.playURL)
             if let progress = entry.progress { item.playbackProgress = progress }
-            if let image = entry.image { item.setImageURL(image, for: .screenScale1x); item.setImageURL(image, for: .screenScale2x) }
+            if let image = entry.image { item.setImageURL(image, for: .screenScale1x); item.setImageURL(Self.large(image), for: .screenScale2x) }
             return item
         }
         guard !items.isEmpty else { return nil }
@@ -91,11 +91,19 @@ final class ContentProvider: TVTopShelfContentProvider {
             item.displayAction = TVTopShelfAction(url: url); item.playAction = TVTopShelfAction(url: url)
             let image = channel.image ?? fallbackImage(channel)
             item.setImageURL(image, for: .screenScale1x)
-            item.setImageURL(image, for: .screenScale2x)
+            item.setImageURL(image.map(Self.large), for: .screenScale2x)
             return item
         }
         let section = TVTopShelfItemCollection(items: items); section.title = "Live TV"
         return section
+    }
+    /// BBC image URLs carry their size in the path (…/ic/640x360/…); ask for 1280x720 on 4K (2x) screens.
+    static func large(_ url: URL) -> URL {
+        let text = url.absoluteString
+        for small in ["/640x360/", "/960x540/"] where text.contains(small) {
+            return URL(string: text.replacingOccurrences(of: small, with: "/1280x720/")) ?? url
+        }
+        return url
     }
     @MainActor private func fallbackImage(_ channel: LiveShelfChannel) -> URL? {
         let url = cacheURL.deletingLastPathComponent().appendingPathComponent("\(channel.id).png")

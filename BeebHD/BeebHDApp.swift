@@ -2,6 +2,11 @@
 import SwiftUI
 
 @main struct BeebHDApp: App {
+    init() {
+        // Artwork comes through AsyncImage, which uses the shared URL cache; the default is tiny, so pictures
+        // reloaded (grey flicker) whenever a row scrolled back or a page reopened.
+        URLCache.shared = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 400 * 1024 * 1024)
+    }
     var body: some Scene {
         WindowGroup {
             #if DEBUG
