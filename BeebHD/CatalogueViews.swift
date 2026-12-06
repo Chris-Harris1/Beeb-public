@@ -783,6 +783,8 @@ struct ShowCard: View {
     @Published var error: String?
     @Published var retry = 0
     @Published var episodePage = 1
+    /// The next detail sheet should start playing at once (Play/Pause on a card).
+    var playOnOpen = false
     /// The episode grid lists the newest episode first by default; the toggle restores oldest first.
     @Published var newestFirst = true
 
@@ -894,7 +896,8 @@ struct CatalogueShowView: View {
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 380), spacing: 36)], spacing: 30) {  // 4 columns (3 in sidebar layout)
                     ForEach(visibleEpisodes) { episode in
-                        Button { state.selection = episode.programme } label: { ProgrammeCard(programme: episode.programme, progress: history.progress(for: episode.id)) }.buttonStyle(ProgrammeCardStyle()).focused($focusedEpisode, equals: episode.id)
+                        Button { state.playOnOpen = false; state.selection = episode.programme } label: { ProgrammeCard(programme: episode.programme, progress: history.progress(for: episode.id)) }.buttonStyle(ProgrammeCardStyle()).focused($focusedEpisode, equals: episode.id)
+                            .onPlayPauseCommand { state.playOnOpen = true; state.selection = episode.programme }   // Play/Pause plays
                     }
                 }
                 .background {
@@ -934,7 +937,7 @@ struct CatalogueShowView: View {
             // Land on the primary action (Start watching / Resume), as the Apple TV app and Netflix do; after
             // paging, sorting or choosing a series, land on the first episode shown.
             if watchTarget != nil && !gridFocusRequested { playButtonFocused = true } else { focusedEpisode = first }
-        }.sheet(item: $state.selection) { DetailView(programme: $0, show: current, library: library) }
+        }.sheet(item: $state.selection, onDismiss: { state.playOnOpen = false }) { DetailView(programme: $0, show: current, library: library, playImmediately: state.playOnOpen) }
         .onExitCommand { dismiss() }
     }
 }

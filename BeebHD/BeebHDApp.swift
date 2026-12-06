@@ -79,6 +79,8 @@ struct DetailView: View {
     let programme: Programme
     var show: CatalogueShow? = nil
     @ObservedObject var library: Library
+    /// Start playing as soon as the sheet opens (Play/Pause pressed on an episode card).
+    var playImmediately = false
     @StateObject private var playback = PlaybackModel()
     @EnvironmentObject private var history: WatchHistory
     @Environment(\.dismiss) private var dismiss
@@ -193,6 +195,9 @@ struct DetailView: View {
             #if DEBUG
             if ProcessInfo.processInfo.environment["BEEB_UI_PREVIEW"] == "detail" { return }
             #endif
+            if playImmediately, !playback.loading, !state.playing {
+                playback.start(programme, history: history, show: show) { state.playing = true }
+            }
             state.fresh = try? await PlaybackExtrasAPI().programme(programme.id)
         }
         .fullScreenCover(isPresented: $state.playing, onDismiss: { playback.stop() }) { PlaybackScreen(model: playback) }
