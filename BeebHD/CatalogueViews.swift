@@ -54,6 +54,14 @@ struct HomeView: View {
     private var activeMemory: NavigationFocusMemory { remembersTabs ? tabMemories.memory(for: tab) : navigationMemory }
     /// Kept tabs only: a page is pushed over this tab's root (and so over its header).
     private func pageOpen(_ value: BeebTab) -> Bool { shownRoots[value]?.isEmpty ?? false }
+    /// Shared stack only: the root views on screen (empty while a page is pushed over the root), and a counter that
+    /// rebuilds the stack (back to its root) when the sidebar opened from a page switches to another tab.
+    @State private var sharedRoots: Set<UUID>?
+    @State private var sharedStackReset = 0
+    /// Shared stack only: a page is pushed over the root (and so over its header).
+    private var sharedPageOpen: Bool { !remembersTabs && (sharedRoots?.isEmpty ?? false) }
+    /// A page covers the header of the tab on screen, whichever way tabs are kept.
+    private var pageOnScreen: Bool { remembersTabs ? pageOpen(tab) : sharedPageOpen }
     /// Last item in the top menu bar: the current person; opens the Who's watching picker.
     @ViewBuilder private var profileTab: some View {
         if profiles.profiles.count > 1 {
@@ -149,6 +157,8 @@ struct HomeView: View {
     private func menuItem(_ value: BeebTab) -> some View {
         BeebTabButton(tab: value, selected: tab, focus: $focusedTab) {
             let changed = tab != value
+            // Shared stack: leaving a page for another tab starts that tab at its root, as switching tabs always has.
+            if changed && sharedPageOpen { navigationMemory.forget(); sharedStackReset += 1 }
             tab = value
             closeSidebar(restore: !changed)
         }.onMoveCommand { direction in
@@ -157,8 +167,8 @@ struct HomeView: View {
             switch direction {
             case .up:
                 if position == 0 {
-                    // Kept tabs: a page open in this tab covers its header, so there's no Beeb button to move up to.
-                    if !(remembersTabs && pageOpen(tab)) { focusedTab = nil; menuIconFocused = true }
+                    // A page open in this tab covers its header, so there's no Beeb button to move up to.
+                    if !pageOnScreen { focusedTab = nil; menuIconFocused = true }
                 }
                 else { focusedTab = values[position - 1] }
             case .down: focusedTab = values[min(values.count - 1, position + 1)]
@@ -209,6 +219,8 @@ struct HomeView: View {
             if remembersTabs { settleKeptTabFocus(sameTab: restore); return }
             if restore, navigationMemory.restore() { return }
             navigationMemory.discard()
+            // On a page the root (hero, Beeb button) is covered: tvOS picks the page's default focus.
+            if sharedPageOpen { return }
             if tab == .home { homeState.heroFocusRequest += 1 }
             else { iconFocusRequest += 1 }
         }
@@ -358,7 +370,9 @@ struct HomeView: View {
         if tab == .home { homeState.heroFocusRequest += 1 } else { iconFocusRequest += 1 }
     }
     /// Settings › Remember place in each tab off (the default): one NavigationStack shared by every tab; `.id(tab)`
-    /// rebuilds the tab's content on each switch.
+    /// rebuilds the tab's content on each switch. On the root, the edge observer and sidebar live inside the stack, as
+    /// they always have. A pushed page covers both, so while one is open a second observer and the sidebar sit above
+    /// the stack: Left at a page's left edge opens the sidebar over the page.
     private var sharedStackBody: some View {
         NavigationStack {
             ZStack {
@@ -395,9 +409,29 @@ struct HomeView: View {
             .modifier(RootBackAction(active: tab != .home) {
                 sidebarOpen = false; tab = .home; homeState.heroFocusRequest += 1
             }).overlay(alignment: .topLeading) {
-                if usesSidebar && sidebarOpen { sidebar.transition(.move(edge: .leading).combined(with: .opacity)) }
-            }
-        }.id("\(liveLaunch?.id.uuidString ?? "")-\(shelfLink?.id.uuidString ?? "")").environmentObject(history).tint(.pink)
+                if usesSidebar && sidebarOpen && !sharedPageOpen { sidebar.transition(.move(edge: .leading).combined(with: .opacity)) }
+            }.modifier(RootVisibility { id, shown in sharedRootVisibility(id: id, shown: shown) })
+        }
+        .id(sharedStackReset)
+        // While the sidebar is open over a pushed page, the page is disabled like the root content is.
+        .disabled(sidebarOpen && sharedPageOpen)
+        .background {
+            // Outside the stack, so it sees the pushed page; the root keeps its own observer (Up to the top bar).
+            NavigationEdgeObserver(enabled: usesSidebar && sharedPageOpen && !sidebarOpen && focusedTab == nil && !menuIconFocused,
+                                   onLeft: openSidebar)
+        }.overlay(alignment: .topLeading) {
+            if usesSidebar && sidebarOpen && sharedPageOpen { sidebar.transition(.move(edge: .leading).combined(with: .opacity)) }
+        }
+        .id("\(liveLaunch?.id.uuidString ?? "")-\(shelfLink?.id.uuidString ?? "")").environmentObject(history).tint(.pink)
+    }
+    private func sharedRootVisibility(id: UUID, shown: Bool) {
+        var roots = sharedRoots ?? []
+        if shown { roots.insert(id) } else { roots.remove(id) }
+        let wasOpen = sharedRoots.map { $0.isEmpty } ?? false
+        sharedRoots = roots
+        // The root's remembered place is covered by a page; it's used again once the root is back.
+        if roots.isEmpty && !wasOpen { navigationMemory.pause() }
+        if !roots.isEmpty && wasOpen { navigationMemory.resume() }
     }
     var body: some View {
         Group {
@@ -409,7 +443,7 @@ struct HomeView: View {
         .task(id: iconFocusRequest) {
             guard iconFocusRequest > 0 else { return }
             do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
-            if !sidebarOpen && tab != .home && !(remembersTabs && pageOpen(tab)) { menuIconFocused = true }
+            if !sidebarOpen && tab != .home && !pageOnScreen { menuIconFocused = true }
         }
         .onChange(of: menuIconFocused) { _, focused in
             if focused && !sidebarOpen {
@@ -1143,6 +1177,7 @@ struct CatalogueShowView: View {
     @EnvironmentObject private var history: WatchHistory
     /// False while this page sits in a hidden kept tab (Settings › Remember place in each tab); always true otherwise.
     @Environment(\.beebTabActive) private var tabActive
+    @Environment(\.beebFocusMemory) private var focusMemory
     /// What the big button should open: resume the part-watched episode, the next one after a finished one,
     /// or the first episode of the oldest series.
     private var watchTarget: (label: String, programme: Programme, subtitle: String)? {
@@ -1310,6 +1345,19 @@ struct CatalogueShowView: View {
         }.beebPageBackground()
         .sheet(item: $state.selection, onDismiss: { state.playOnOpen = false }) { DetailView(programme: $0, show: current, library: library, playImmediately: state.playOnOpen) }
         .onExitCommand { dismiss() }
+        // Closing the sidebar opened from this page (Left at its edge) brings focus back to the same episode or button.
+        .onChange(of: focusedEpisode) { _, episode in
+            if let episode {
+                let target = $focusedEpisode
+                focusMemory?.remember { target.wrappedValue = episode }
+            }
+        }
+        .onChange(of: playButtonFocused) { _, focused in
+            if focused {
+                let target = $playButtonFocused
+                focusMemory?.remember { target.wrappedValue = true }
+            }
+        }
     }
 }
 struct SavedProgrammes: View {

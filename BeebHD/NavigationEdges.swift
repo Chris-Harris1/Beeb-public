@@ -88,7 +88,19 @@ extension EnvironmentValues {
         return true
     }
     /// Kept tabs only: the remembered place is no longer on screen (a page was pushed over it).
-    func forget() { current = nil; captured = nil }
+    func forget() { current = nil; captured = nil; paused = nil }
+    /// Shared stack only: a page covers the root. Set the root's place aside while pages remember their own, so the
+    /// sidebar opened from a page can't send focus to the covered root.
+    private var paused: (() -> Void)?
+    func pause() {
+        if let current { paused = current }
+        current = nil; captured = nil
+    }
+    /// Shared stack only: the root is back on screen; go back to its place (a page's place is gone with the page).
+    func resume() {
+        if let paused { current = paused }
+        paused = nil
+    }
 }
 private struct SidebarFocusMemoryKey: EnvironmentKey {
     static let defaultValue: NavigationFocusMemory? = nil
