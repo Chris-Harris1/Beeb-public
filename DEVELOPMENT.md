@@ -51,6 +51,8 @@ python3 Tests/test_public_release.py
 .venv-setup/bin/python Tests/test_setup_helper.py
 ```
 
+`scripts/run-tests.sh` runs every `./test*.sh` suite and the Python tests in one go, carries on after a failure and prints a summary; `scripts/run-tests.sh --tvos-simulator <UDID>` runs the Swift suites in a booted tvOS Simulator. GitHub Actions runs both on every push, and on `personal` a dev release is published only if they pass (the search timing check, `./test-search-performance.sh`, is report-only there).
+
 The final helper test requires the optional Python environment from SETUP-UHD.md. Tests use fixtures except explicit live modes. The DASH suite opens loopback sockets; it cannot run fully in a sandbox that denies local listeners. See VALIDATION.md and RELEASE-CHECKS.md for completed checks and limitations.
 
 ## Check and package public source

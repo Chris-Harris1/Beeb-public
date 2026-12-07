@@ -4,11 +4,13 @@
 # No Apple credentials are involved: the IPA is unsigned. Sign and install it with a sideloading tool such as
 # atvloadly (point it at this repository in "Source" mode, or at the release asset's URL).
 #
-# Every push to any branch, or a manual run (Actions > Build unsigned IPA > Run workflow), creates a release
-# tagged dev-<5-digit run number> with the IPA and its SHA-256, and keeps only the newest 5 dev releases.
+# Every push to any branch, or a manual run (Actions > Build unsigned IPA > Run workflow), builds the IPA and keeps
+# it as an artifact on the run. On the personal branch the "release" job then creates a release tagged
+# dev-<5-digit run number> with the IPA and its SHA-256, and keeps only the newest 5 dev releases.
 #
-# The separate "tests" job runs the offline test suites (scripts/run-tests.sh) on the macOS host and again in a
-# tvOS Simulator. It reports only: the build and release don't wait for it or depend on its result.
+# The "tests" job runs the offline test suites (scripts/run-tests.sh) on the macOS host and again in a tvOS
+# Simulator, alongside the build. The release is published only when the build and the tests both passed. The
+# search timing check is report-only (see its step).
 name: Build unsigned IPA
 
 on:
@@ -27,6 +29,11 @@ jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 45
+    outputs:
+      name: ${{ steps.out.outputs.name }}
+      version: ${{ steps.out.outputs.version }}
+      short: ${{ steps.out.outputs.short }}
+      branch: ${{ steps.out.outputs.branch }}
     env:
       # Build from a neutral path: Xcode records source/build paths in the binary, and the project's checker
       # rejects home-folder paths such as /Users/runner/ (see PUBLIC-RELEASE.md).
@@ -71,27 +78,6 @@ jobs:
           path: dist/*
           retention-days: 14
 
-      - name: Publish dev release
-        # Only the personal branch publishes releases (the Apple TVs install the newest one); other branches
-        # just keep the build as an artifact on the Actions run.
-        if: github.ref_name == 'personal'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Zero-padded: GitHub lists releases sorted by tag text, and sideloaders such as atvloadly take the
-          # first one, so dev-9 would outrank dev-11.
-          tag=$(printf 'dev-%05d' "$GITHUB_RUN_NUMBER")
-          gh release create "$tag" dist/* \
-            --target "$GITHUB_SHA" \
-            --title "Beeb ${{ steps.out.outputs.version }} dev build ${GITHUB_RUN_NUMBER} (${{ steps.out.outputs.branch }} @ ${{ steps.out.outputs.short }})" \
-            --notes "Unsigned development build from branch \`${{ steps.out.outputs.branch }}\`, commit ${GITHUB_SHA}. Must be signed before installation (e.g. atvloadly). Not an official Beeb release." \
-            --latest
-          # keep the newest 5 padded dev releases; remove old unpadded ones (dev-9 etc.), which would sort first
-          gh release list --limit 100 --json tagName,createdAt \
-            --jq '(map(select(.tagName | test("^dev-[0-9]{5}$"))) | sort_by(.createdAt) | reverse | .[5:] | .[].tagName),
-                  (.[] | select(.tagName | test("^dev-[0-9]{1,4}$")) | .tagName)' |
-          while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
-
   tests:
     runs-on: macos-15
     timeout-minutes: 30
@@ -120,7 +106,16 @@ jobs:
           .venv-setup/bin/pip install --quiet -r scripts/requirements-setup.txt
 
       - name: Unit tests (macOS host)
+        env:
+          BEEB_TEST_SKIP: test-search-performance.sh   # run in the next step
         run: scripts/run-tests.sh
+
+      - name: Search results and timing (report only)
+        # Checks the cached search against an uncached one, then a 250 ms budget for 42 searches. CI Macs measured
+        # 232 ms, too close to the budget to block a release on a slow runner, so a failure here is shown but
+        # doesn't fail the job.
+        continue-on-error: true
+        run: ./test-search-performance.sh
 
       - name: Unit tests (tvOS Simulator)
         if: always() && steps.sim.outputs.udid != ''
@@ -139,3 +134,35 @@ jobs:
           name: test-logs
           path: build/test-logs-*
           retention-days: 14
+
+  release:
+    # Only the personal branch publishes releases (the Apple TVs install the newest one); other branches just keep
+    # the build as an artifact on the Actions run. A failed build or failed unit tests means no release.
+    if: github.ref_name == 'personal'
+    needs: [build, tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.name }}
+          path: dist
+
+      - name: Publish dev release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Zero-padded: GitHub lists releases sorted by tag text, and sideloaders such as atvloadly take the
+          # first one, so dev-9 would outrank dev-11.
+          tag=$(printf 'dev-%05d' "$GITHUB_RUN_NUMBER")
+          gh release create "$tag" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "Beeb ${{ needs.build.outputs.version }} dev build ${GITHUB_RUN_NUMBER} (${{ needs.build.outputs.branch }} @ ${{ needs.build.outputs.short }})" \
+            --notes "Unsigned development build from branch \`${{ needs.build.outputs.branch }}\`, commit ${GITHUB_SHA}. Must be signed before installation (e.g. atvloadly). Not an official Beeb release." \
+            --latest
+          # keep the newest 5 padded dev releases; remove old unpadded ones (dev-9 etc.), which would sort first
+          gh release list --limit 100 --json tagName,createdAt \
+            --jq '(map(select(.tagName | test("^dev-[0-9]{5}$"))) | sort_by(.createdAt) | reverse | .[5:] | .[].tagName),
+                  (.[] | select(.tagName | test("^dev-[0-9]{1,4}$")) | .tagName)' |
+          while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
