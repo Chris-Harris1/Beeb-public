@@ -67,6 +67,9 @@ for script in test.sh test-*.sh; do
     [ -n "$detail" ] || detail=$(tail -n 4 "$logs/$script.log")
     echo "::error title=$script failed ($mode)::$(printf '%s' "$detail" | tr '\n' ' ' | cut -c1-900)"
   fi
+  # Timing-based suites: show the measured time, to see how close CI runs to the budget.
+  timing=$(grep -h 'Cached worker:' "$logs/$script.log" | head -1)
+  [ -n "$timing" ] && echo "::notice title=$script timing ($mode)::$timing"
   record "$script" $result $((SECONDS - start))
 done
 
