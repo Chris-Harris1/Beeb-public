@@ -34,6 +34,7 @@ struct HomeView: View {
     @State private var shelfLink: TopShelfLinkRequest?
     @FocusState private var focusedTab: BeebTab?
     @FocusState private var menuIconFocused: Bool
+    @FocusState private var profileItemFocused: Bool
     @State private var sidebarOpen = false
     @State private var iconFocusRequest = 0
     @ObservedObject private var profiles = ProfileStore.shared
@@ -171,7 +172,9 @@ struct HomeView: View {
                     if !pageOnScreen { focusedTab = nil; menuIconFocused = true }
                 }
                 else { focusedTab = values[position - 1] }
-            case .down: focusedTab = values[min(values.count - 1, position + 1)]
+            case .down:
+                if position == values.count - 1 && showsSidebarProfileItem { focusedTab = nil; profileItemFocused = true }
+                else { focusedTab = values[min(values.count - 1, position + 1)] }
             case .right: closeSidebar()
             default: break
             }
@@ -184,7 +187,8 @@ struct HomeView: View {
                 Spacer(minLength: 24)
                 // A plain 1-pt rule: it spans the panel's content width, so it keeps the same 18-pt inset as the rows on both sides.
                 Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
-                menuItem(.settings)
+                if visibleTabs.contains(.settings) { menuItem(.settings) }
+                else if showsSidebarProfileItem { sidebarProfileItem }
             }.padding(18).frame(width: 296, height: max(600, geometry.size.height - 196))
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28))
                 .overlay { RoundedRectangle(cornerRadius: 28).strokeBorder(.white.opacity(0.18), lineWidth: 1) }
@@ -193,6 +197,35 @@ struct HomeView: View {
                 .onAppear { focusedTab = tab }
                 .onExitCommand { closeSidebar() }
         }.ignoresSafeArea()
+    }
+    /// Kids profiles hide Settings, which is where the sidebar layout switches profile, so offer the
+    /// Who's watching picker in its place (the top menu bar has its own profile pill).
+    private var showsSidebarProfileItem: Bool { !visibleTabs.contains(.settings) && profiles.profiles.count > 1 }
+    private var sidebarProfileItem: some View {
+        Button {
+            closeSidebar()
+            profiles.pickerRequired = false
+            showProfilePicker = true
+        } label: {
+            // Same fixed-width icon slot as the tab rows (BeebTabButton), so the name lines up with their labels.
+            HStack(spacing: 14) {
+                Image(systemName: "person.crop.circle.fill").frame(width: 46, alignment: .center).accessibilityHidden(true)
+                Text(profiles.currentProfile.name)
+            }.font(.system(size: 25, weight: .semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20).frame(height: 68)
+                .foregroundStyle(profileItemFocused ? Color.black : .white.opacity(0.75))
+                .background(profileItemFocused ? Color.white : .clear, in: RoundedRectangle(cornerRadius: 18))
+                .shadow(color: .pink.opacity(profileItemFocused ? 0.55 : 0), radius: 16)
+        }.buttonStyle(BeebTabStyle()).focused($profileItemFocused).focusEffectDisabled()
+            .accessibilityLabel("Profile \(profiles.currentProfile.name). Select to switch profile.")
+            .onMoveCommand { direction in
+                switch direction {
+                case .up: profileItemFocused = false; focusedTab = visibleTabs.last
+                case .right: closeSidebar()
+                default: break
+                }
+            }
     }
     private func focusNavigation() {
         // Cancel a pending Down-to-hero request before moving focus back to the menu.
@@ -212,6 +245,7 @@ struct HomeView: View {
         guard sidebarOpen else { return }
         focusedTab = nil
         menuIconFocused = false
+        profileItemFocused = false
         withAnimation(.easeOut(duration: 0.2), completionCriteria: .removed) {
             sidebarOpen = false
         } completion: {
@@ -1143,7 +1177,7 @@ struct ShowCard: View {
         for series in cachedSeries { for episode in series.episodes where cachedSeriesOfEpisode[episode.id] == nil { cachedSeriesOfEpisode[episode.id] = series.id } }
         cachedOrder = [:]
     }
-    /// Oldest series first, extras after their series (Start watching begins at the first of these).
+    /// Oldest series first, extras after their series.
     func series(of show: CatalogueShow) -> [CatalogueSeries] { refresh(show); return cachedSeries }
     /// The series tabs, in the episode sort's direction: newest series leftmost under Newest first.
     func tabs(of show: CatalogueShow) -> [CatalogueSeries] { refresh(show); return newestFirst ? cachedNewestSeries : cachedSeries }
@@ -1178,10 +1212,13 @@ struct CatalogueShowView: View {
     @Environment(\.beebTabActive) private var tabActive
     @Environment(\.beebFocusMemory) private var focusMemory
     /// What the big button should open: resume the part-watched episode, the next one after a finished one,
-    /// or the first episode of the oldest series.
+    /// or the first episode of the selected series tab (the leftmost tab, so the newest series under Newest first),
+    /// so it always matches the grid below.
     private var watchTarget: (label: String, programme: Programme, subtitle: String)? {
         if let target = historyTarget { return target }
-        guard let series = orderedSeries.first, let first = state.episodes(of: series, in: current).first else { return nil }
+        // The selected tab's first episode in story order, whichever way the grid is sorted (Newest first lists
+        // it last), and only one this profile can play.
+        guard let first = playableEpisodes(of: selectedSeriesID).first else { return nil }
         return ("Start watching", first.programme, first.subtitle)
     }
     /// Resume the part-watched episode, or the next one after a finished one, from viewing history.
@@ -1216,12 +1253,15 @@ struct CatalogueShowView: View {
         if let target = historyTarget, let id = state.seriesIDOfEpisode(target.programme.id, in: current) { return id }
         return seriesTabs.first?.id
     }
-    var selectedEpisodes: [CatalogueEpisode] {
-        let id = selectedSeriesID
-        let group = orderedSeries.first { $0.id == id }
-        var episodes = group.map { state.episodes(of: $0, in: current) } ?? []
-        if state.newestFirst { episodes.reverse() }
+    /// A series' episodes oldest first, without those a kids profile can't play (BBC guidance).
+    private func playableEpisodes(of seriesID: String?) -> [CatalogueEpisode] {
+        guard let group = orderedSeries.first(where: { $0.id == seriesID }) else { return [] }
+        let episodes = state.episodes(of: group, in: current)
         return ProfileStore.shared.kidsMode ? episodes.filter { ($0.programme.guidance ?? "").isEmpty } : episodes
+    }
+    var selectedEpisodes: [CatalogueEpisode] {
+        let episodes = playableEpisodes(of: selectedSeriesID)
+        return state.newestFirst ? episodes.reversed() : episodes
     }
     /// Series tabs and the sort button sit between the header and the grid; Up must reach them rather than jump to Saved.
     var hasControlsAboveGrid: Bool { orderedSeries.count > 1 || selectedEpisodes.count > 1 }
@@ -1251,7 +1291,10 @@ struct CatalogueShowView: View {
                                 Text(target.label == "Resume" ? "Continue" : target.label).font(.system(size: 22)).foregroundStyle(.secondary)
                                 Text(target.subtitle).font(.system(size: 30, weight: .semibold)).lineLimit(1)
                             }
-                        }.padding(.vertical, 8).focusSection()
+                        }.padding(.vertical, 8)
+                            // Full width, so Down from Saved (top right) lands here rather than on the tabs or the
+                            // right-hand sort button below, and Up from any tab or episode column comes back to it.
+                            .frame(maxWidth: .infinity, alignment: .leading).focusSection()
                     }
                 }.frame(maxWidth: .infinity, minHeight: 400, alignment: .bottomLeading)
                     .background { CinematicBackdrop(url: headerImage).padding(.horizontal, -60).padding(.top, -60) }
@@ -1303,7 +1346,9 @@ struct CatalogueShowView: View {
                     }
                 }
                 .background(alignment: .top) {
-                    WideBookmarkFocusGuide(destination: bookmarkFocus, enabled: !hasControlsAboveGrid && episodes.prefix(episodeColumns).contains { $0.id == focusedEpisode })
+                    // Only with nothing between the grid and Saved: the full-width Start watching / Resume row, when
+                    // there is one, is where Up from the first row belongs.
+                    WideBookmarkFocusGuide(destination: bookmarkFocus, enabled: !hasControlsAboveGrid && watchTarget == nil && episodes.prefix(episodeColumns).contains { $0.id == focusedEpisode })
                         .frame(height: 24).offset(y: -26)
                 }
                 if state.show != nil && episodes.isEmpty { Text("No episodes are currently available.").foregroundStyle(.secondary) }
