@@ -41,6 +41,10 @@ chmod +x "$out"
 EOF
   chmod +x "$shim/xcrun"
   export PATH="$shim:$PATH"
+  # Spawned processes start in the simulator's data folder, so suites that open repository files by relative path
+  # (e.g. BeebHD/CatalogueSeed.plist) find them through links there.
+  simdata="$HOME/Library/Developer/CoreSimulator/Devices/$udid/data"
+  for dir in BeebHD Shared Tests TopShelf; do [ -e "$simdata/$dir" ] || ln -s "$PWD/$dir" "$simdata/$dir"; done
 fi
 
 logs="$PWD/build/test-logs-$mode"; mkdir -p "$logs"
