@@ -38,6 +38,22 @@ struct HomeView: View {
     @State private var iconFocusRequest = 0
     @ObservedObject private var profiles = ProfileStore.shared
     @State private var showProfilePicker = ProfileStore.shared.pickerRequired
+    /// Settings › Remember place in each tab (A1), read once at launch. On: every visited tab keeps its own navigation
+    /// stack alive behind the visible one (`keptTabsBody`). Off: the single shared stack in `body` rebuilds the tab on
+    /// every switch, exactly as before.
+    @State private var remembersTabs = UserDefaults.standard.bool(forKey: TabPlace.settingKey)
+    /// Kept tabs only: tabs visited since launch (or since the last reset), the root views of each tab that are on
+    /// screen (empty while a page is pushed over the root), each live header's height (hidden tabs keep a spacer of
+    /// that height) and a request to focus the top bar after switching with it.
+    @State private var keptTabs: [BeebTab] = []
+    @State private var shownRoots: [BeebTab: Set<UUID>] = [:]
+    @State private var headerHeights: [BeebTab: CGFloat] = [:]
+    @State private var headerFocusRequest = 0
+    @StateObject private var tabMemories = TabFocusMemories()
+    /// The sidebar focus memory for what's on screen: one per tab when tabs are kept, else the shared one.
+    private var activeMemory: NavigationFocusMemory { remembersTabs ? tabMemories.memory(for: tab) : navigationMemory }
+    /// Kept tabs only: a page is pushed over this tab's root (and so over its header).
+    private func pageOpen(_ value: BeebTab) -> Bool { shownRoots[value]?.isEmpty ?? false }
     /// Last item in the top menu bar: the current person; opens the Who's watching picker.
     @ViewBuilder private var profileTab: some View {
         if profiles.profiles.count > 1 {
@@ -77,11 +93,14 @@ struct HomeView: View {
             Spacer(minLength: 0)
         }.padding(.horizontal, 64).padding(.top, 48).padding(.bottom, 16)
     }
-    private var navigationIcon: some View {
+    private var headerBar: some View {
         Group {
             if usesSidebar { sidebarHeader }
             else { horizontalHeader.focusSection().defaultFocus($focusedTab, tab) }
-        }.onChange(of: profiles.current) { _, _ in if !visibleTabs.contains(tab) { tab = .home } }
+        }
+    }
+    private var navigationIcon: some View {
+        headerBar.onChange(of: profiles.current) { _, _ in if !visibleTabs.contains(tab) { tab = .home } }
         .onChange(of: profiles.kidsMode) { _, _ in if !visibleTabs.contains(tab) { tab = .home } }
         .fullScreenCover(isPresented: $showProfilePicker) {
             WhoIsWatchingView(required: profiles.pickerRequired, dismiss: { showProfilePicker = false }) { id in
@@ -100,7 +119,7 @@ struct HomeView: View {
             if modern { Spacer(minLength: 12) }
             HStack(spacing: modern ? 4 : 14) {
                 ForEach(visibleTabs, id: \.self) { value in
-                    Button { tab = value } label: {
+                    Button { tab = value; if remembersTabs { headerFocusRequest += 1 } } label: {
                         HStack(spacing: 8) {
                             if modern { Image(systemName: value.icon) }
                             Text(value.rawValue)
@@ -137,7 +156,10 @@ struct HomeView: View {
             let position = values.firstIndex(of: value) ?? 0
             switch direction {
             case .up:
-                if position == 0 { focusedTab = nil; menuIconFocused = true }
+                if position == 0 {
+                    // Kept tabs: a page open in this tab covers its header, so there's no Beeb button to move up to.
+                    if !(remembersTabs && pageOpen(tab)) { focusedTab = nil; menuIconFocused = true }
+                }
                 else { focusedTab = values[position - 1] }
             case .down: focusedTab = values[min(values.count - 1, position + 1)]
             case .right: closeSidebar()
@@ -165,14 +187,15 @@ struct HomeView: View {
     private func focusNavigation() {
         // Cancel a pending Down-to-hero request before moving focus back to the menu.
         homeState.heroFocusRequest = 0
-        homeState.scrollTopRequest += 1
+        // Kept tabs: only scroll Home to the top when Home is the tab on screen.
+        if !remembersTabs || tab == .home { homeState.scrollTopRequest += 1 }
         if usesSidebar { menuIconFocused = true } else { focusedTab = tab }
     }
     private func openSidebar() {
         guard usesSidebar, !sidebarOpen else { return }
         homeState.heroFocusRequest = 0
         iconFocusRequest = 0
-        navigationMemory.capture()
+        activeMemory.capture()
         withAnimation(.easeOut(duration: 0.2)) { sidebarOpen = true }
     }
     private func closeSidebar(restore: Bool = true) {
@@ -183,13 +206,160 @@ struct HomeView: View {
             sidebarOpen = false
         } completion: {
             guard !sidebarOpen else { return }
+            if remembersTabs { settleKeptTabFocus(sameTab: restore); return }
             if restore, navigationMemory.restore() { return }
             navigationMemory.discard()
             if tab == .home { homeState.heroFocusRequest += 1 }
             else { iconFocusRequest += 1 }
         }
     }
-    var body: some View {
+    // MARK: Settings › Remember place in each tab on (A1)
+    //
+    // Every visited tab (except Settings) stays alive in its own NavigationStack, stacked in a ZStack. Only the selected
+    // one is shown; the others are invisible, disabled, out of hit testing and accessibility, so the focus engine can't
+    // reach them, and their header is a plain spacer (the live header, with its focus bindings, exists only once).
+    // The sidebar is drawn above all the stacks, so Left at the left edge of a pushed page opens it as well.
+    private var keptTabsBody: some View {
+        ZStack {
+            Color.beebBackground.ignoresSafeArea()
+            ForEach(visibleTabs.filter { $0 == tab || ($0 != .settings && keptTabs.contains($0)) }, id: \.self) { value in
+                keptTab(value)
+            }
+        }.background {
+            // Outside every tab's stack, so pushed pages count too; Up to the top bar only when the root is on screen.
+            NavigationEdgeObserver(enabled: !sidebarOpen && focusedTab == nil && !menuIconFocused,
+                                   onLeft: usesSidebar ? openSidebar : nil,
+                                   onUp: modern && !usesSidebar && !pageOpen(tab) ? focusNavigation : nil)
+        }.overlay(alignment: .topLeading) {
+            if usesSidebar && sidebarOpen { sidebar.transition(.move(edge: .leading).combined(with: .opacity)) }
+        }
+        // These hang off the header in the shared stack; here there is one header per tab, so they live once, up here.
+        .onChange(of: profiles.current) { _, _ in
+            if !visibleTabs.contains(tab) { tab = .home }
+            dropHiddenKeptTabs()
+        }
+        .onChange(of: profiles.kidsMode) { _, _ in
+            if !visibleTabs.contains(tab) { tab = .home }
+            dropHiddenKeptTabs()
+        }
+        .fullScreenCover(isPresented: $showProfilePicker) {
+            WhoIsWatchingView(required: profiles.pickerRequired, dismiss: { showProfilePicker = false }) { id in
+                profiles.select(id)
+                profiles.pickerRequired = false
+                showProfilePicker = false
+            }
+        }
+        .onAppear { keep(tab) }
+        .onChange(of: tab) { old, new in keep(old); keep(new) }
+        .onChange(of: homescreenLayout) { _, _ in dropHiddenKeptTabs() }
+        .onChange(of: modernNavigation) { _, _ in dropHiddenKeptTabs() }
+        .onChange(of: display4KUHDCategory) { _, _ in dropHiddenKeptTabs() }
+        .task(id: headerFocusRequest) {
+            // The top bar belongs to each tab, so switching with it replaces the focused button: focus the new one.
+            guard headerFocusRequest > 0 else { return }
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            if !sidebarOpen && !pageOpen(tab) { focusedTab = tab }
+        }
+        .id("\(liveLaunch?.id.uuidString ?? "")-\(shelfLink?.id.uuidString ?? "")").environmentObject(history).tint(.pink)
+    }
+    private func keep(_ value: BeebTab) {
+        if value != .settings && !keptTabs.contains(value) { keptTabs.append(value) }
+    }
+    /// After a profile, layout or 4K setting change, start the hidden tabs afresh (the visible one stays as it is).
+    private func dropHiddenKeptTabs() {
+        keptTabs = [tab]
+        tabMemories.reset(keeping: tab)
+    }
+    private func keptTab(_ value: BeebTab) -> some View {
+        let active = value == tab
+        return NavigationStack {
+            ZStack {
+                Color.beebBackground.ignoresSafeArea()
+                keptTabRoot(value)
+            }
+            .environment(\.beebFocusMemory, tabMemories.memory(for: value))
+            .environment(\.beebOpenSidebar, usesSidebar ? openSidebar : nil)
+            .environment(\.beebFocusNavigation, modern && !usesSidebar ? focusNavigation : nil)
+            // Back on a tab's root goes Home, as in the shared stack (a closure or nil, so the tab keeps its identity).
+            .onExitCommand(perform: active && value != .home ? { returnHome() } : nil)
+            .modifier(RootVisibility { id, shown in rootVisibility(value, id: id, shown: shown) })
+        }
+        .environment(\.beebTabActive, active)
+        // While the sidebar is open over a pushed page, the page is disabled like the root content is.
+        .disabled(!active || (sidebarOpen && pageOpen(value)))
+        .opacity(active ? 1 : 0)
+        .allowsHitTesting(active)
+        .accessibilityHidden(!active)
+        .zIndex(active ? 1 : 0)
+    }
+    @ViewBuilder private func keptTabRoot(_ value: BeebTab) -> some View {
+        if value == .home && modern && !profiles.kidsMode {
+            DiscoveryHome(catalogue: catalogue, index: index, library: library, state: homeState,
+                          header: keptHeader(value), menuOpen: sidebarOpen && value == tab,
+                          focusHeader: focusNavigation)
+        } else {
+            VStack(spacing: 0) {
+                keptHeader(value)
+                keptTabContent(value).disabled(sidebarOpen)
+            }
+        }
+    }
+    /// The same views as the shared stack's switch.
+    @ViewBuilder private func keptTabContent(_ value: BeebTab) -> some View {
+        switch value {
+        case .home:
+            if profiles.kidsMode { KidsHomeView(catalogue: catalogue, library: library) }
+            else { ClassicDiscoveryHome(catalogue: catalogue, index: index, library: library, state: homeState) }
+        case .uhd: UHDCategoryView(index: index, catalogue: catalogue, library: library)
+        case .browse: BrowseView(catalogue: catalogue, library: library, index: index)
+        case .search: CatalogueSearchView(index: index, catalogue: catalogue, library: library)
+        case .live: LiveView(launch: liveLaunch, library: library)
+        case .saved: SavedProgrammes(catalogue: catalogue, library: library)
+        case .settings: SettingsView(catalogue: catalogue)
+        }
+    }
+    /// The live header (Beeb button or top bar) on the visible tab; a spacer of the same height on hidden ones, so no
+    /// second copy of the header's focus bindings exists and nothing moves when the tab is shown again.
+    @ViewBuilder private func keptHeader(_ value: BeebTab) -> some View {
+        if value == tab {
+            headerBar.background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { headerHeights[value] = proxy.size.height }
+                        .onChange(of: proxy.size.height) { _, height in headerHeights[value] = height }
+                }
+            }
+        } else {
+            Color.clear.frame(height: headerHeights[value] ?? 0).accessibilityHidden(true)
+        }
+    }
+    private func rootVisibility(_ value: BeebTab, id: UUID, shown: Bool) {
+        var roots = shownRoots[value] ?? []
+        if shown { roots.insert(id) } else {
+            roots.remove(id)
+            // What the tab remembered is under the pushed page now; it remembers again once its root is back.
+            tabMemories.memory(for: value).forget()
+        }
+        // A tab that is no longer kept (dropped, or Settings left) has no page open: it starts afresh next time.
+        shownRoots[value] = roots.isEmpty && value != tab && !keptTabs.contains(value) ? nil : roots
+    }
+    private func returnHome() {
+        sidebarOpen = false; tab = .home
+        if !pageOpen(.home) { homeState.heroFocusRequest += 1 }
+    }
+    /// After the sidebar closes: back to where you were in this tab (or, after a switch, where you last were in the new
+    /// tab), else the hero (Home) or the Beeb button. With a page open in the tab, its root and header are covered, so
+    /// focus is left to tvOS, which picks the page's default (e.g. Play / Resume).
+    private func settleKeptTabFocus(sameTab: Bool) {
+        let memory = tabMemories.memory(for: tab)
+        guard !pageOpen(tab) else { memory.discard(); return }
+        if sameTab ? memory.restore() : memory.restoreLatest() { return }
+        memory.discard()
+        if tab == .home { homeState.heroFocusRequest += 1 } else { iconFocusRequest += 1 }
+    }
+    /// Settings › Remember place in each tab off (the default): one NavigationStack shared by every tab; `.id(tab)`
+    /// rebuilds the tab's content on each switch.
+    private var sharedStackBody: some View {
         NavigationStack {
             ZStack {
                 Color.beebBackground.ignoresSafeArea()
@@ -228,18 +398,23 @@ struct HomeView: View {
                 if usesSidebar && sidebarOpen { sidebar.transition(.move(edge: .leading).combined(with: .opacity)) }
             }
         }.id("\(liveLaunch?.id.uuidString ?? "")-\(shelfLink?.id.uuidString ?? "")").environmentObject(history).tint(.pink)
+    }
+    var body: some View {
+        Group {
+            if remembersTabs { keptTabsBody } else { sharedStackBody }
+        }
         .overlay { TopShelfLinkHost(request: shelfLink, catalogue: catalogue, library: library).environmentObject(history).tint(.pink) }
         .onReceive(library.$saved) { TopShelfPublisher.publish(saved: $0, records: history.records) }
         .onReceive(history.$records) { TopShelfPublisher.publish(saved: library.saved, records: $0) }
         .task(id: iconFocusRequest) {
             guard iconFocusRequest > 0 else { return }
             do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
-            if !sidebarOpen && tab != .home { menuIconFocused = true }
+            if !sidebarOpen && tab != .home && !(remembersTabs && pageOpen(tab)) { menuIconFocused = true }
         }
         .onChange(of: menuIconFocused) { _, focused in
             if focused && !sidebarOpen {
                 let target = $menuIconFocused
-                navigationMemory.remember { target.wrappedValue = true }
+                activeMemory.remember { target.wrappedValue = true }
             }
         }
         .onChange(of: focusedTab) { _, focused in
@@ -254,6 +429,7 @@ struct HomeView: View {
         .onChange(of: modernNavigation) { _, _ in sidebarOpen = false; focusedTab = nil; menuIconFocused = false }
         .onOpenURL { url in
             sidebarOpen = false
+            if remembersTabs { keptTabs = []; tabMemories.reset(keeping: nil) }   // every tab is rebuilt (see .id)
             if let link = BeebLink.parse(url) {
                 NotificationCenter.default.post(name: .beebLaunchLive, object: nil)
                 shelfLink = TopShelfLinkRequest(link: link)
@@ -363,13 +539,14 @@ struct DiscoveryHome<Header: View>: View {
     @Environment(\.beebFocusMemory) private var focusMemory
     @Environment(\.scenePhase) private var phase
     @Environment(\.beebOpenSidebar) private var openSidebar
+    @Environment(\.beebTabActive) private var tabActive
     @FocusState private var bannerFocused: Bool
     @FocusState private var heroSaveFocused: Bool
     @FocusState private var focusedCard: String?
     @EnvironmentObject private var history: WatchHistory
     @State private var visible = false
     private var rotationKey: BannerRotationKey {
-        BannerRotationKey(index: state.banner, count: catalogue.home?.features.count ?? 0, paused: !visible || bannerFocused || heroSaveFocused || menuOpen || phase != .active)
+        BannerRotationKey(index: state.banner, count: catalogue.home?.features.count ?? 0, paused: !visible || !tabActive || bannerFocused || heroSaveFocused || menuOpen || phase != .active)
     }
     /// "Resume" when an episode of the featured programme is part-watched, otherwise "Play".
     private func heroLabel(_ feature: HomeFeature) -> String {
@@ -502,7 +679,7 @@ struct DiscoveryHome<Header: View>: View {
         .task(id: rotationKey) {
             guard !rotationKey.paused, rotationKey.count > 1 else { return }
             do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
-            guard !Task.isCancelled, visible, !bannerFocused, !heroSaveFocused, !menuOpen, phase == .active else { return }
+            guard !Task.isCancelled, visible, tabActive, !bannerFocused, !heroSaveFocused, !menuOpen, phase == .active else { return }
             withAnimation(.easeInOut(duration: 0.4)) { state.banner = (state.banner + 1) % rotationKey.count }
         }
     }
@@ -577,11 +754,12 @@ private struct ClassicDiscoveryHome: View {
     @ObservedObject var library: Library
     @ObservedObject var state: HomeState
     @Environment(\.scenePhase) private var phase
+    @Environment(\.beebTabActive) private var tabActive
     @FocusState private var bannerFocused: Bool
     @FocusState private var focusedCard: String?
     @State private var visible = false
     private var rotationKey: BannerRotationKey {
-        BannerRotationKey(index: state.banner, count: catalogue.home?.features.count ?? 0, paused: !visible || bannerFocused || phase != .active)
+        BannerRotationKey(index: state.banner, count: catalogue.home?.features.count ?? 0, paused: !visible || !tabActive || bannerFocused || phase != .active)
     }
     var body: some View {
         ScrollView {
@@ -652,7 +830,7 @@ private struct ClassicDiscoveryHome: View {
         .task(id: rotationKey) {
             guard !rotationKey.paused, rotationKey.count > 1 else { return }
             do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
-            guard !Task.isCancelled, visible, !bannerFocused, phase == .active else { return }
+            guard !Task.isCancelled, visible, tabActive, !bannerFocused, phase == .active else { return }
             withAnimation(.easeInOut(duration: 0.4)) { state.banner = (state.banner + 1) % rotationKey.count }
         }
     }
@@ -963,6 +1141,8 @@ struct CatalogueShowView: View {
     /// Set once the viewer pages, sorts or picks a series: from then on focus follows the grid.
     @State private var gridFocusRequested = false
     @EnvironmentObject private var history: WatchHistory
+    /// False while this page sits in a hidden kept tab (Settings › Remember place in each tab); always true otherwise.
+    @Environment(\.beebTabActive) private var tabActive
     /// What the big button should open: resume the part-watched episode, the next one after a finished one,
     /// or the first episode of the oldest series.
     private var watchTarget: (label: String, programme: Programme, subtitle: String)? {
@@ -1114,7 +1294,8 @@ struct CatalogueShowView: View {
                     state.seriesID = orderedSeries.last(where: { $0.episodes.contains { $0.programme.uhdListed == true } })?.id ?? ""
                 }
             } catch { if !Task.isCancelled && state.show == nil { state.error = error.localizedDescription } }
-            if autoPlay, !autoPlayDone, !Task.isCancelled, state.show != nil, let target = watchTarget {
+            // Not from a tab that was switched away from while the page loaded: the player would open over another tab.
+            if autoPlay, !autoPlayDone, tabActive, !Task.isCancelled, state.show != nil, let target = watchTarget {
                 autoPlayDone = true
                 state.playOnOpen = true
                 state.selection = target.programme
@@ -1175,6 +1356,8 @@ struct LiveView: View {
     @ObservedObject private var profileStore = ProfileStore.shared
     private static let kidsChannels: Set<String> = ["cbbc", "cbeebies"]
     @Environment(\.scenePhase) private var phase
+    /// False while Channels is a hidden kept tab (Settings › Remember place in each tab); always true otherwise.
+    @Environment(\.beebTabActive) private var tabActive
     @StateObject private var state = LiveState()
     @StateObject private var playback = PlaybackModel()
     @EnvironmentObject private var history: WatchHistory
@@ -1286,8 +1469,8 @@ struct LiveView: View {
                 Button("Cancel", role: .cancel) {}
             }
         }
-        .task(id: "\(state.retry)-\(phase)-\(state.playing)") {
-            guard phase == .active, !state.playing else { return }
+        .task(id: "\(state.retry)-\(phase)-\(state.playing)-\(tabActive)") {
+            guard phase == .active, !state.playing, tabActive else { return }
             #if DEBUG
             if ProcessInfo.processInfo.environment["BEEB_LIVE_ROUTE_VALIDATE"] == "1" || ProcessInfo.processInfo.environment["BEEB_UI_PREVIEW"] == "review" { return }
             #endif
@@ -1319,6 +1502,8 @@ struct LiveView: View {
             } catch { if !Task.isCancelled { state.error = error.localizedDescription } }
         }.fullScreenCover(isPresented: $state.playing, onDismiss: { playback.stop() }) { PlaybackScreen(model: playback) }
         .onDisappear { if !state.playing { playback.stop() } }
+        // A hidden kept tab: as if it had disappeared, so a channel still connecting can't open the player later.
+        .onChange(of: tabActive) { _, active in if !active && !state.playing { playback.stop() } }
     }
 }
 struct SettingsView: View {
@@ -1329,6 +1514,7 @@ struct SettingsView: View {
     @AppStorage("display4KUHDCategory") private var display4KUHDCategory = true
     @AppStorage("offerLiveFromStart") private var offerLiveFromStart = false
     @AppStorage("autoplayNextEpisode") private var autoplayNextEpisode = true
+    @AppStorage(TabPlace.settingKey) private var rememberTabPlace = false
     @AppStorage("homescreenLayout") private var homescreenLayout = "Modern"
     @AppStorage("modernNavigation") private var modernNavigation = "Sidebar"
     @AppStorage("bbcOneRegion") private var bbcOne = "bbc_one_london"
@@ -1439,6 +1625,9 @@ struct SettingsView: View {
                 Toggle("Autoplay next episode", isOn: $autoplayNextEpisode)
                 Text("When on, the next episode starts 10 seconds after one finishes (press Cancel to stay). A Next episode button appears in the last 30 seconds either way.")
                     .font(.system(size: 22)).foregroundStyle(.secondary)
+                Toggle("Remember place in each tab", isOn: $rememberTabPlace)
+                Text("When on, Home, Search, Browse, Channels, 4K UHD and Saved each keep their scroll position and any page you opened, so switching tabs and back returns you to where you were. With the sidebar, press Left on an open page to switch tabs. Takes effect the next time Beeb starts: close it from the app switcher (press the TV button twice, swipe up on Beeb) or restart the Apple TV.")
+                    .font(.system(size: 22)).foregroundStyle(.secondary)
                 Toggle("Display 4K UHD category", isOn: $display4KUHDCategory)
                     .accessibilityIdentifier("Display4KUHDCategoryToggle").rememberSidebarFocus()
                 Text("Playback automatically selects the best available quality, including 4K HDR when available. Live channel quality adapts to the stream BBC supplies.").foregroundStyle(.secondary)
@@ -1500,6 +1689,28 @@ private struct RegionSelectionView: View {
     }
 }
 
+/// Settings › Remember place in each tab.
+enum TabPlace { static let settingKey = "rememberTabPlace" }
+/// One sidebar focus memory per kept tab.
+@MainActor private final class TabFocusMemories: ObservableObject {
+    private var memories: [BeebTab: NavigationFocusMemory] = [:]
+    func memory(for tab: BeebTab) -> NavigationFocusMemory {
+        if let memory = memories[tab] { return memory }
+        let memory = NavigationFocusMemory()
+        memories[tab] = memory
+        return memory
+    }
+    func reset(keeping tab: BeebTab?) { memories = memories.filter { $0.key == tab } }
+}
+/// Reports when a tab's root view is on screen: it disappears while a page is pushed over it. Each instance has its own
+/// id, so a rebuilt root appearing before the old one disappears is still counted correctly.
+private struct RootVisibility: ViewModifier {
+    let report: (UUID, Bool) -> Void
+    @State private var id = UUID()
+    func body(content: Content) -> some View {
+        content.onAppear { report(id, true) }.onDisappear { report(id, false) }
+    }
+}
 private struct RootBackAction: ViewModifier {
     let active: Bool
     let action: () -> Void

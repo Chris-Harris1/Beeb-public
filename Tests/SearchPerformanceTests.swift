@@ -5,7 +5,11 @@ import Foundation
         let queries = ["Have", "Have I", "Have I Got", "Have I Got News for You", "Industry", "i", "Planet Earth"]
         let baseline = CommandLine.arguments.contains("--baseline")
         let worker = CatalogueSearchWorker()
-        let expectedResults = baseline ? [:] : Dictionary(uniqueKeysWithValues: queries.map { ($0, snapshot.search($0).map(\.id)) })
+        // The worker caches PreparedCatalogueSearch (word-start matching and ranking since 653a081), so its results must
+        // equal a fresh, uncached evaluation of that search. (CatalogueIndexSnapshot.search is the older substring
+        // search, still used by the Mac app, so it is no longer the reference.)
+        let reference = PreparedCatalogueSearch(snapshot)
+        let expectedResults = baseline ? [:] : Dictionary(uniqueKeysWithValues: queries.map { ($0, reference.search($0).map(\.id)) })
         let start = Date()
         var count = 0
         for query in queries {

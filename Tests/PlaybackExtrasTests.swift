@@ -65,7 +65,7 @@ func check(_ condition: @autoclosure () -> Bool, _ message: String) { preconditi
         ]]])
         let date = ISO8601DateFormatter().date(from: "2026-10-15T14:44:59Z")!
         let current = try DiscoveryAPI.currentBroadcast(schedule, now: date)
-        check(current?.title == "Current show" && current?.image?.absoluteString.contains("640x360") == true, "Current broadcast artwork and title")
+        check(current?.title == "Current show" && current?.image?.absoluteString.contains("960x540") == true, "Current broadcast artwork and title")
         let next = try DiscoveryAPI.currentBroadcast(schedule, now: date.addingTimeInterval(1))
         check(next?.title == "Next show", "Schedule rollover uses exact end boundary")
         let base = URL(string: "https://example.org/path/master.m3u8?token=test")!

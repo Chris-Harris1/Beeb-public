@@ -14,6 +14,8 @@ struct ContinueWatchingRow: View {
     @ObservedObject var library: Library
     @StateObject private var state = ContinueState()
     @StateObject private var playback = PlaybackModel()
+    /// False while Home is a hidden kept tab (Settings › Remember place in each tab); always true otherwise.
+    @Environment(\.beebTabActive) private var tabActive
     /// Finished films/one-offs have nothing left to continue, and a finished episode with no known next one is
     /// kept for 14 days (a new episode may appear), then hidden. Records stay in history (resume points, sync).
     private var visibleRecords: [WatchRecord] {
@@ -50,6 +52,10 @@ struct ContinueWatchingRow: View {
             .sheet(item: $state.browse) { CatalogueShowView(show: $0, catalogue: catalogue, library: library) }
             .onDisappear {
                 if !state.playing { state.operation?.cancel(); playback.stop() }
+            }
+            // Home hidden behind another kept tab: as if it had disappeared, so the player can't open over that tab.
+            .onChange(of: tabActive) { _, active in
+                if !active && !state.playing { state.operation?.cancel(); playback.stop() }
             }
         }
     }
