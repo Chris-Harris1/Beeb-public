@@ -6,6 +6,9 @@
 #
 # Every push to any branch, or a manual run (Actions > Build unsigned IPA > Run workflow), creates a release
 # tagged dev-<5-digit run number> with the IPA and its SHA-256, and keeps only the newest 5 dev releases.
+#
+# The separate "tests" job runs the offline test suites (scripts/run-tests.sh) on the macOS host and again in a
+# tvOS Simulator. It reports only: the build and release don't wait for it or depend on its result.
 name: Build unsigned IPA
 
 on:
@@ -88,3 +91,47 @@ jobs:
             --jq '(map(select(.tagName | test("^dev-[0-9]{5}$"))) | sort_by(.createdAt) | reverse | .[5:] | .[].tagName),
                   (.[] | select(.tagName | test("^dev-[0-9]{1,4}$")) | .tagName)' |
           while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
+
+  tests:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode and available tvOS simulators
+        id: sim
+        run: |
+          xcodebuild -version
+          xcrun simctl list devices available
+          # newest tvOS runtime, preferring an Apple TV 4K
+          udid=$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          devices = json.load(sys.stdin)["devices"]
+          tvos = [(tuple(int(n) for n in re.findall(r"tvOS-(\d+)-(\d+)", rt)[0]), d) for rt, ds in devices.items()
+                  if "tvOS" in rt for d in ds]
+          tvos.sort(key=lambda x: (x[0], "4K" in x[1]["name"]), reverse=True)
+          print(tvos[0][1]["udid"] if tvos else "")')
+          echo "Chosen simulator: $udid"
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+
+      - name: Python environment for the setup-helper tests
+        run: |
+          python3 -m venv .venv-setup
+          .venv-setup/bin/pip install --quiet -r scripts/requirements-setup.txt
+
+      - name: Unit tests (macOS host)
+        run: scripts/run-tests.sh
+
+      - name: Unit tests (tvOS Simulator)
+        if: always() && steps.sim.outputs.udid != ''
+        run: |
+          xcrun simctl boot "${{ steps.sim.outputs.udid }}" || true
+          xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
+          scripts/run-tests.sh --tvos-simulator "${{ steps.sim.outputs.udid }}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-logs
+          path: build/test-logs-*
+          retention-days: 14
