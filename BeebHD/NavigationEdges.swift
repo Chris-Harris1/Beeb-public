@@ -80,6 +80,15 @@ extension EnvironmentValues {
         action()
         return true
     }
+    /// Kept tabs only: move focus back to the last place remembered in this tab (the tab was hidden meanwhile).
+    func restoreLatest() -> Bool {
+        captured = nil
+        guard let action = current else { return false }
+        action()
+        return true
+    }
+    /// Kept tabs only: the remembered place is no longer on screen (a page was pushed over it).
+    func forget() { current = nil; captured = nil }
 }
 private struct SidebarFocusMemoryKey: EnvironmentKey {
     static let defaultValue: NavigationFocusMemory? = nil
