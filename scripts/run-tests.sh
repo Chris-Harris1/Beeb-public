@@ -61,7 +61,12 @@ for script in test.sh test-*.sh; do
   start=$SECONDS
   if bash "./$script" 2>&1 | tee "$logs/$script.log"; then result=pass; else result=fail; fi
   echo "::endgroup::"
-  [ $result = fail ] && echo "::error title=$script failed::$(grep -E 'Fatal error|Precondition failed|error:' "$logs/$script.log" | head -3 | tr '\n' ' ')"
+  if [ $result = fail ]; then
+    # The failing check if there is one, else the end of the log (a crash, a hang killed by a timeout, …).
+    detail=$(grep -E 'Fatal error|Precondition failed|error:' "$logs/$script.log" | head -3)
+    [ -n "$detail" ] || detail=$(tail -n 4 "$logs/$script.log")
+    echo "::error title=$script failed ($mode)::$(printf '%s' "$detail" | tr '\n' ' ' | cut -c1-900)"
+  fi
   record "$script" $result $((SECONDS - start))
 done
 
@@ -77,6 +82,7 @@ if [ $mode = macos ]; then
     start=$SECONDS
     if $python "$t" -v 2>&1 | tee "$logs/$name.log"; then result=pass; else result=fail; fi
     echo "::endgroup::"
+    [ $result = fail ] && echo "::error title=$name failed::$(grep -E '^(FAIL|ERROR):|Error' "$logs/$name.log" | head -3 | tr '\n' ' ' | cut -c1-900)"
     ran=$(grep -Eo '^Ran [0-9]+ tests?' "$logs/$name.log" | tail -1)
     record "$name${ran:+ ($ran)}" $result $((SECONDS - start))
   done
@@ -84,6 +90,7 @@ fi
 
 printf '\n%s\n' "$summary"
 echo "passed ${#pass[@]}, failed ${#fail[@]}, skipped ${#skip[@]} (mode: $mode)"
+echo "::notice title=Tests ($mode)::passed ${#pass[@]}: ${pass[*]:-none} | failed ${#fail[@]}: ${fail[*]:-none} | skipped ${#skip[@]}: ${skip[*]:-none}"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   { echo "### Tests ($mode): ${#pass[@]} passed, ${#fail[@]} failed, ${#skip[@]} skipped"; echo; echo "$summary"; } >> "$GITHUB_STEP_SUMMARY"
 fi
