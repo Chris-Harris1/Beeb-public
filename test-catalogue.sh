@@ -12,5 +12,5 @@ xcrun swiftc "${common[@]}" BeebHD/CatalogueStore.swift Tests/CatalogueLifecycle
 xcrun swiftc "${common[@]}" BeebHD/Profiles.swift BeebHD/Library.swift Tests/LibraryTests.swift -o "$test_dir/library-tests"
 "$test_dir/library-tests"
 
-xcrun swiftc "${common[@]}" BeebHD/CatalogueIndex.swift BeebHD/CatalogueIndexStore.swift Tests/CatalogueIndexTests.swift -o "$test_dir/catalogue-index-tests"
+xcrun swiftc "${common[@]}" BeebHD/Profiles.swift BeebHD/WatchHistory.swift BeebHD/CatalogueIndex.swift BeebHD/CatalogueIndexStore.swift Tests/CatalogueIndexTests.swift -o "$test_dir/catalogue-index-tests"
 "$test_dir/catalogue-index-tests" BeebHD/CatalogueSeed.plist "$@"
