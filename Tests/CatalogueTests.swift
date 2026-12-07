@@ -19,7 +19,7 @@ actor RequestLog {
         second["images"] = ["standard": "https://example.org/{recipe}/episode-two.jpg", "promotional_with_logo": "https://example.org/show-logo.jpg"]
         let artworkPage = try CatalogueAPI.parseEpisodes(JSONSerialization.data(withJSONObject: ["programme_episodes": ["page": 1, "per_page": 30, "count": 2, "elements": [first, second]]]))
         check(artworkPage.episodes.map { $0.programme.image?.lastPathComponent } == ["episode-one.jpg", "episode-two.jpg"], "Episode cards retain distinct episode stills instead of shared show artwork")
-        check(artworkPage.episodes.first?.programme.image?.absoluteString.contains("640x360") == true, "Episode still uses thumbnail recipe")
+        check(artworkPage.episodes.first?.programme.image?.absoluteString.contains("960x540") == true, "Episode still uses the card-size recipe (960x540)")
         check(CatalogueAPI.episodeImage(["standard": "", "promotional": "https://example.org/plain.jpg", "promotional_with_logo": "https://example.org/logo.jpg"])?.lastPathComponent == "plain.jpg", "Missing episode still falls back to plain promotional artwork")
         check(CatalogueAPI.episodeImage(["promotional_with_logo": "https://example.org/logo.jpg"])?.lastPathComponent == "logo.jpg", "Episode artwork has a last-resort show fallback")
         check(CatalogueAPI.episodeImage(nil) == nil, "Missing artwork remains absent")
