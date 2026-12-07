@@ -363,13 +363,14 @@ struct DiscoveryHome<Header: View>: View {
     @Environment(\.beebFocusMemory) private var focusMemory
     @Environment(\.scenePhase) private var phase
     @Environment(\.beebOpenSidebar) private var openSidebar
+    @Environment(\.beebTabActive) private var tabActive
     @FocusState private var bannerFocused: Bool
     @FocusState private var heroSaveFocused: Bool
     @FocusState private var focusedCard: String?
     @EnvironmentObject private var history: WatchHistory
     @State private var visible = false
     private var rotationKey: BannerRotationKey {
-        BannerRotationKey(index: state.banner, count: catalogue.home?.features.count ?? 0, paused: !visible || bannerFocused || heroSaveFocused || menuOpen || phase != .active)
+        BannerRotationKey(index: state.banner, count: catalogue.home?.features.count ?? 0, paused: !visible || !tabActive || bannerFocused || heroSaveFocused || menuOpen || phase != .active)
     }
     /// "Resume" when an episode of the featured programme is part-watched, otherwise "Play".
     private func heroLabel(_ feature: HomeFeature) -> String {
@@ -502,7 +503,7 @@ struct DiscoveryHome<Header: View>: View {
         .task(id: rotationKey) {
             guard !rotationKey.paused, rotationKey.count > 1 else { return }
             do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
-            guard !Task.isCancelled, visible, !bannerFocused, !heroSaveFocused, !menuOpen, phase == .active else { return }
+            guard !Task.isCancelled, visible, tabActive, !bannerFocused, !heroSaveFocused, !menuOpen, phase == .active else { return }
             withAnimation(.easeInOut(duration: 0.4)) { state.banner = (state.banner + 1) % rotationKey.count }
         }
     }
@@ -577,11 +578,12 @@ private struct ClassicDiscoveryHome: View {
     @ObservedObject var library: Library
     @ObservedObject var state: HomeState
     @Environment(\.scenePhase) private var phase
+    @Environment(\.beebTabActive) private var tabActive
     @FocusState private var bannerFocused: Bool
     @FocusState private var focusedCard: String?
     @State private var visible = false
     private var rotationKey: BannerRotationKey {
-        BannerRotationKey(index: state.banner, count: catalogue.home?.features.count ?? 0, paused: !visible || bannerFocused || phase != .active)
+        BannerRotationKey(index: state.banner, count: catalogue.home?.features.count ?? 0, paused: !visible || !tabActive || bannerFocused || phase != .active)
     }
     var body: some View {
         ScrollView {
@@ -652,7 +654,7 @@ private struct ClassicDiscoveryHome: View {
         .task(id: rotationKey) {
             guard !rotationKey.paused, rotationKey.count > 1 else { return }
             do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
-            guard !Task.isCancelled, visible, !bannerFocused, phase == .active else { return }
+            guard !Task.isCancelled, visible, tabActive, !bannerFocused, phase == .active else { return }
             withAnimation(.easeInOut(duration: 0.4)) { state.banner = (state.banner + 1) % rotationKey.count }
         }
     }
@@ -963,6 +965,8 @@ struct CatalogueShowView: View {
     /// Set once the viewer pages, sorts or picks a series: from then on focus follows the grid.
     @State private var gridFocusRequested = false
     @EnvironmentObject private var history: WatchHistory
+    /// False while this page sits in a hidden kept tab (Settings › Remember place in each tab); always true otherwise.
+    @Environment(\.beebTabActive) private var tabActive
     /// What the big button should open: resume the part-watched episode, the next one after a finished one,
     /// or the first episode of the oldest series.
     private var watchTarget: (label: String, programme: Programme, subtitle: String)? {
@@ -1114,7 +1118,8 @@ struct CatalogueShowView: View {
                     state.seriesID = orderedSeries.last(where: { $0.episodes.contains { $0.programme.uhdListed == true } })?.id ?? ""
                 }
             } catch { if !Task.isCancelled && state.show == nil { state.error = error.localizedDescription } }
-            if autoPlay, !autoPlayDone, !Task.isCancelled, state.show != nil, let target = watchTarget {
+            // Not from a tab that was switched away from while the page loaded: the player would open over another tab.
+            if autoPlay, !autoPlayDone, tabActive, !Task.isCancelled, state.show != nil, let target = watchTarget {
                 autoPlayDone = true
                 state.playOnOpen = true
                 state.selection = target.programme
@@ -1175,6 +1180,8 @@ struct LiveView: View {
     @ObservedObject private var profileStore = ProfileStore.shared
     private static let kidsChannels: Set<String> = ["cbbc", "cbeebies"]
     @Environment(\.scenePhase) private var phase
+    /// False while Channels is a hidden kept tab (Settings › Remember place in each tab); always true otherwise.
+    @Environment(\.beebTabActive) private var tabActive
     @StateObject private var state = LiveState()
     @StateObject private var playback = PlaybackModel()
     @EnvironmentObject private var history: WatchHistory
@@ -1286,8 +1293,8 @@ struct LiveView: View {
                 Button("Cancel", role: .cancel) {}
             }
         }
-        .task(id: "\(state.retry)-\(phase)-\(state.playing)") {
-            guard phase == .active, !state.playing else { return }
+        .task(id: "\(state.retry)-\(phase)-\(state.playing)-\(tabActive)") {
+            guard phase == .active, !state.playing, tabActive else { return }
             #if DEBUG
             if ProcessInfo.processInfo.environment["BEEB_LIVE_ROUTE_VALIDATE"] == "1" || ProcessInfo.processInfo.environment["BEEB_UI_PREVIEW"] == "review" { return }
             #endif
@@ -1319,6 +1326,8 @@ struct LiveView: View {
             } catch { if !Task.isCancelled { state.error = error.localizedDescription } }
         }.fullScreenCover(isPresented: $state.playing, onDismiss: { playback.stop() }) { PlaybackScreen(model: playback) }
         .onDisappear { if !state.playing { playback.stop() } }
+        // A hidden kept tab: as if it had disappeared, so a channel still connecting can't open the player later.
+        .onChange(of: tabActive) { _, active in if !active && !state.playing { playback.stop() } }
     }
 }
 struct SettingsView: View {

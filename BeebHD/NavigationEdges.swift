@@ -106,6 +106,18 @@ extension View {
     func rememberSidebarFocus() -> some View { modifier(RememberSidebarFocus()) }
 }
 
+/// False while a kept tab is hidden behind another one (Settings › Remember place in each tab). Always true otherwise,
+/// so views that start something asynchronously (autoplay, live channel connection) can hold back while hidden.
+private struct TabActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+extension EnvironmentValues {
+    var beebTabActive: Bool {
+        get { self[TabActiveKey.self] }
+        set { self[TabActiveKey.self] = newValue }
+    }
+}
+
 /// Native SwiftUI buttons keep a stable focus binding for each option, including
 /// when the surrounding page is temporarily disabled by the sidebar.
 struct BeebNavigationSegments: View {
