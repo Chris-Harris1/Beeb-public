@@ -77,22 +77,42 @@ import SwiftUI
         #if DEBUG
         if ProcessInfo.processInfo.environment["BEEB_UI_PREVIEW"] == "programme" { return show }
         #endif
-        if let loaded = details[show.id], let at = detailsAt[show.id], Date().timeIntervalSince(at) < 1800 {
+        if let loaded = recentCopy(show.id) {
             programmeOpened?(loaded, show.id); return loaded
         }
         let old = await cache.read(CatalogueShow.self, key: "show-" + show.id)
         do {
-            let metadata: CatalogueShow
-            if let episodeID = show.discoveryEpisodeID {
-                metadata = try await discovery.parent(of: Programme(id: episodeID, title: show.title, summary: "", image: nil, version: "", guidance: nil))
-            } else { metadata = try await discovery.show(show.id) }
-            let updated = try await catalogue.details(metadata)
-            details[show.id] = updated; detailsAt[show.id] = Date(); recent.removeAll { $0 == show.id }; recent.append(show.id)
-            while recent.count > 12 { let gone = recent.removeFirst(); details.removeValue(forKey: gone); detailsAt.removeValue(forKey: gone) }
+            let updated = try await download(show)
+            remember(updated, for: show.id)
             try? await cache.write(updated, key: "show-" + show.id)
             programmeOpened?(updated, show.id)
             return updated
         } catch { if !Task.isCancelled, let old { return old }; throw error }
+    }
+    /// For the quiet new-episode check: the programme's current episode list. A copy opened in the last 30 minutes
+    /// is used as it is; otherwise BBC is asked and the disk cache refreshed. Unlike open() it doesn't report the
+    /// programme as opened or fall back to an older copy (a failed check is simply tried again later).
+    func latest(_ show: CatalogueShow) async throws -> CatalogueShow {
+        if let loaded = recentCopy(show.id) { return loaded }
+        let updated = try await download(show)
+        try? await cache.write(updated, key: "show-" + show.id)
+        return updated
+    }
+    /// Keeps a fresh copy in memory (the 12 most recent), so opening it within 30 minutes needs no requests.
+    func remember(_ show: CatalogueShow, for id: String) {
+        details[id] = show; detailsAt[id] = Date(); recent.removeAll { $0 == id }; recent.append(id)
+        while recent.count > 12 { let gone = recent.removeFirst(); details.removeValue(forKey: gone); detailsAt.removeValue(forKey: gone) }
+    }
+    private func recentCopy(_ id: String) -> CatalogueShow? {
+        guard let loaded = details[id], let at = detailsAt[id], Date().timeIntervalSince(at) < 1800 else { return nil }
+        return loaded
+    }
+    private func download(_ show: CatalogueShow) async throws -> CatalogueShow {
+        let metadata: CatalogueShow
+        if let episodeID = show.discoveryEpisodeID {
+            metadata = try await discovery.parent(of: Programme(id: episodeID, title: show.title, summary: "", image: nil, version: "", guidance: nil))
+        } else { metadata = try await discovery.show(show.id) }
+        return try await catalogue.details(metadata)
     }
 }
 struct PageSnapshot: Codable { let shows: [CatalogueShow]; let page: Int; let totalPages: Int; let count: Int }

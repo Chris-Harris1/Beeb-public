@@ -43,6 +43,16 @@ import Foundation
         let opened = try await linkedStore.open(linked)
         precondition(opened.id == "b0000003" && opened.episodes.count == 2 && opened.uhdEpisodeCount == 1, "Linked episode opens all episodes, including non-UHD")
         precondition(observedParent == opened.id && observedSource == linked.id, "Publish opened details for passive UHD discovery and alias learning")
+        // The quiet new-episode check: reuses a copy opened in the last 30 minutes and doesn't report an open.
+        observedParent = ""
+        let checked = try await linkedStore.latest(linked)
+        precondition(checked.id == opened.id && checked.episodes.count == 2 && observedParent.isEmpty, "The new-episode check reuses a recent copy quietly")
+        let offlineDetails = CatalogueStore(discovery: fail, catalogue: CatalogueAPI(fetch: { _ in throw BBCError.message("Offline") }), cache: cache)
+        var checkFailed = false
+        do { _ = try await offlineDetails.latest(linked) } catch { checkFailed = true }
+        precondition(checkFailed, "A failed check doesn't fall back to an older copy (it's tried again later)")
+        let offlineOpen = try await offlineDetails.open(linked)
+        precondition(offlineOpen.id == opened.id, "Opening a programme offline still falls back to its saved copy")
         let continuousRequests = RequestLogForLifecycle()
         let continuous = ContinuousCatalogueStore(api: DiscoveryAPI(fetch: { url in
             await continuousRequests.record(url)

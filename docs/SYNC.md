@@ -94,7 +94,10 @@ from elsewhere, put the server behind HTTPS (for example a reverse proxy) or a V
 
 - `kind`: `history` (Continue Watching), `saved`, `profiles` (sent with `profile: "household"`), `settings`, `channels` (favourite channels: `id`, `position`), `episodes` (per-episode progress: `id`, `position`, `duration`, `completed`)
   (household settings such as the kids PIN, also `profile: "household"`).
-- Records are opaque objects with an `id` and `updatedAt` (seconds since 2001-01-01).
+  Each profile also sends one `settings` record, `newEpisodes`, holding its Saved programmes' new-episode state
+  (merged programme by programme in the app).
+- Records are opaque objects with an `id` and `updatedAt` (seconds since 2001-01-01). Keep fields you don't know
+  (for example `newEpisodeAt` on `history` records).
 - Merge per `(profile, kind)`: newest `updatedAt` per id wins; a removal beats records that aren't newer than it;
   a newer record clears the removal. Reply with the merged `{"records": [...], "removed": {...}}`.
 - `{"profile": "<id>", "purge": true}` deletes everything for that profile.

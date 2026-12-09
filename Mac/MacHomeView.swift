@@ -105,8 +105,16 @@ struct MacContinueWatchingRow: View {
     @State private var preparing = false
     @State private var error: String?
     @State private var operation: Task<Void, Never>?
+    /// Newest first, without finished programmes that have nothing after them (as on the TV, see NewEpisodes).
+    private var records: [WatchRecord] {
+        NewEpisodes.continueItems(records: history.records, alerts: [:], saved: []).compactMap { item -> WatchRecord? in
+            if case .record(let record) = item { return record }
+            return nil
+        }
+    }
     var body: some View {
-        if !history.records.isEmpty {
+        let records = self.records
+        if !records.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     Text("Continue Watching").font(.title2.bold())
@@ -116,7 +124,7 @@ struct MacContinueWatchingRow: View {
                 if let warning = history.warning { MacWarning(warning) }
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
-                        ForEach(history.records) { record in
+                        ForEach(records) { record in
                             Button { open(record) } label: { MacContinueCard(record: record).frame(width: 270) }
                                 .buttonStyle(MacCardStyle()).disabled(preparing)
                                 .contextMenu {
@@ -163,7 +171,7 @@ private struct MacContinueCard: View {
                          progress: record.completed ? nil : record.fraction)
             Text(record.show?.title ?? episode.programme.showTitle ?? episode.programme.title).font(.headline).lineLimit(1)
             Text(episode.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
-            Text(record.completed ? (record.nextEpisode == nil ? "Check for next episode" : "Up next") : "Resume · \(record.remainingMinutes) min left")
+            Text(record.completed ? (record.hasNewEpisode ? "New episode" : "Up next") : "Resume · \(record.remainingMinutes) min left")
                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
