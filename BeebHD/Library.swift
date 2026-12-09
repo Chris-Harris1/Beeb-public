@@ -98,6 +98,8 @@ import Combine
         }
     }
     func contains(_ show: CatalogueShow) -> Bool { saved.contains { $0.id == show.id } }
+    /// When each programme was saved: new-episode checks never count episodes already out then as new.
+    var savedDates: [String: Date] { savedAt }
     func save(_ show: CatalogueShow) {
         var compact = show; compact.episodes = []; compact.indexedAt = nil
         saved.removeAll { $0.id == show.id }; saved.insert(compact, at: 0)

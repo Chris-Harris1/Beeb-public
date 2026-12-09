@@ -7,11 +7,17 @@ enum TopShelfPublisher {
     @MainActor static func publish(saved: [CatalogueShow], records: [WatchRecord]) {
         // Round progress so normal playback updates do not reload the shelf every few seconds.
         func rounded(_ value: Double) -> Double { max(0.02, (value * 20).rounded() / 20) }
-        let continueEntries = records.prefix(12).compactMap { record -> TopShelfEntry? in
+        // In Continue Watching's order, without finished programmes that have nothing after them (Saved programmes'
+        // new episodes have no history record to resume: they're in the Saved list).
+        let shown = NewEpisodes.continueItems(records: records, alerts: [:], saved: []).compactMap { item -> WatchRecord? in
+            if case .record(let record) = item { return record }
+            return nil
+        }
+        let continueEntries = shown.prefix(12).compactMap { record -> TopShelfEntry? in
             guard let resume = BeebLink.resumeURL(record.id) else { return nil }
             let episode = record.completed ? record.nextEpisode ?? record.episode : record.episode
             return TopShelfEntry(id: record.id, title: record.show?.title ?? episode.programme.showTitle ?? episode.programme.title,
-                                 subtitle: record.completed ? "Up next" : episode.subtitle,
+                                 subtitle: record.completed ? (record.hasNewEpisode ? "New episode" : "Up next") : episode.subtitle,
                                  image: episode.programme.image ?? record.show?.image,
                                  displayURL: resume, playURL: resume, progress: record.completed ? nil : rounded(record.fraction))
         }

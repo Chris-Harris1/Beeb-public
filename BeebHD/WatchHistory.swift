@@ -11,9 +11,50 @@ struct WatchRecord: Codable, Identifiable {
     var duration: Double
     var completed: Bool
     var updatedAt: Date
+    /// When a background check found `nextEpisode` after the episode had been finished: the card says "New episode"
+    /// (not "Up next") and moves to the front. Optional, so history saved or synced by older builds still decodes;
+    /// older builds ignore it and show the card as "Up next".
+    var newEpisodeAt: Date? = nil
     var target: Programme? { completed ? nextEpisode?.programme : episode.programme }
     var fraction: Double { min(1, max(0, position / max(1, duration))) }
     var remainingMinutes: Int { max(1, Int(ceil((duration - position) / 60))) }
+    /// A finished episode whose next episode turned up later.
+    var hasNewEpisode: Bool { completed && nextEpisode != nil && newEpisodeAt != nil }
+    /// Continue Watching order: finding a new episode moves the programme to the front.
+    var sortDate: Date { max(updatedAt, newEpisodeAt ?? updatedAt) }
+}
+
+/// New-episode state of one Saved programme (per profile, shared by the household through sync).
+/// - `baseline`: the newest episode when the programme was first checked after being saved, or when its last new
+///   episode was watched or removed. Only episodes after it count as new. Nil when nothing was on iPlayer then: an
+///   episode released since `since` counts instead.
+/// - `pending`: the first episode after the baseline, once one turns up (its "New episode" card).
+/// - `latest`: the newest episode when `pending` was found. Watching or removing the card moves the baseline here,
+///   so the rest of the same batch doesn't bring the card straight back.
+struct SavedEpisodeAlert: Codable, Equatable {
+    var baseline: CatalogueEpisode?
+    var since: Date
+    var pending: CatalogueEpisode? = nil
+    var latest: CatalogueEpisode? = nil
+    var foundAt: Date? = nil
+    var updatedAt: Date
+    /// The new episode was watched, or its card removed: only later episodes count from now on.
+    mutating func acknowledge(at now: Date) {
+        guard let pending else { return }
+        baseline = latest ?? pending.orderingOnly
+        self.pending = nil; latest = nil; foundAt = nil; updatedAt = now
+    }
+}
+
+extension CatalogueEpisode {
+    /// Only what episode ordering needs (series, position, date, slice), for new-episode baselines.
+    var orderingOnly: CatalogueEpisode {
+        let source = programme
+        var copy = Programme(id: source.id, title: source.title, summary: "", image: nil, version: "", guidance: nil)
+        copy.showID = source.showID
+        return CatalogueEpisode(programme: copy, subtitle: subtitle, duration: "", sliceID: sliceID, seriesTitle: seriesTitle,
+                                parentPosition: parentPosition, broadcastDate: broadcastDate)
+    }
 }
 
 /// How far one episode has been watched, so programme pages can mark watched and part-watched episodes.
@@ -162,6 +203,216 @@ enum EpisodeSequence {
     }
 }
 
+extension EpisodeSequence {
+    /// The newest episode in story order: the last one, then on through `next(after:)` while it finds a later one,
+    /// so no episode already listed ever counts as after it.
+    static func newest(in show: CatalogueShow) -> CatalogueEpisode? {
+        guard var current = ordered(show.episodes).last else { return nil }
+        var seen: Set<String> = [current.id]
+        while let later = next(after: current, in: show), seen.insert(later.id).inserted { current = later }
+        return current
+    }
+    /// The first episode in story order released after `cutoff` (nil when none is, or none has a release date).
+    static func firstReleased(after cutoff: Date, in show: CatalogueShow) -> CatalogueEpisode? {
+        ordered(show.episodes.filter { episode in date(episode).map { $0 > cutoff } ?? false }).first
+    }
+}
+
+/// One Continue Watching card: a viewing-history record, or a new episode of a Saved programme.
+enum ContinueItem: Identifiable {
+    case record(WatchRecord)
+    case saved(show: CatalogueShow, alert: SavedEpisodeAlert, episode: CatalogueEpisode)
+    var id: String {
+        switch self {
+        case .record(let record): return record.id
+        case .saved(let show, _, _): return show.id
+        }
+    }
+    var sortDate: Date {
+        switch self {
+        case .record(let record): return record.sortDate
+        case .saved(_, let alert, _): return alert.foundAt ?? alert.updatedAt
+        }
+    }
+    /// The episode the card shows and plays: the part-watched one, else the next or new one.
+    var episode: CatalogueEpisode {
+        switch self {
+        case .record(let record): return record.completed ? record.nextEpisode ?? record.episode : record.episode
+        case .saved(_, _, let episode): return episode
+        }
+    }
+    var title: String {
+        switch self {
+        case .record(let record): return record.show?.title ?? episode.programme.showTitle ?? episode.programme.title
+        case .saved(let show, _, _): return show.title
+        }
+    }
+    var showImage: URL? {
+        switch self {
+        case .record(let record): return record.show?.image
+        case .saved(let show, _, _): return show.image
+        }
+    }
+    /// How far the part-watched episode has got; nil for next and new episodes.
+    var progress: Double? {
+        if case .record(let record) = self, !record.completed { return record.fraction }
+        return nil
+    }
+    /// The line above the title.
+    var label: String {
+        switch self {
+        case .record(let record):
+            if !record.completed { return "Resume · \(record.remainingMinutes) min left" }
+            return record.hasNewEpisode ? "New episode" : "Up next"
+        case .saved: return "New episode"
+        }
+    }
+}
+
+/// "New episode" in Continue Watching, as decisions without the network (WatchHistory.checkForNewEpisodes runs the
+/// checks): which programmes to check, what a fresh episode list means for them, and which cards to show.
+enum NewEpisodes {
+    /// Each programme is checked at most this often (the times are kept per profile, on each Apple TV).
+    static let checkInterval: TimeInterval = 3 * 3600
+    /// A failed check is tried again after this long.
+    static let retryInterval: TimeInterval = 30 * 60
+    /// A finished programme is watched for a new episode for this long; a Saved one always.
+    static let watchedWindow: TimeInterval = 42 * 86400
+    /// Programmes checked at a time.
+    static let concurrency = 2
+    /// Saved programmes with new-episode state kept (the household server keeps up to 300 Saved programmes).
+    static let alertLimit = 300
+
+    /// Finished, with no known next episode, in the last six weeks, and not a film or one-off.
+    static func awaitsNewEpisode(_ record: WatchRecord, now: Date) -> Bool {
+        record.completed && record.nextEpisode == nil && record.show.map { !$0.singleEpisode } == true
+            && now.timeIntervalSince(record.updatedAt) < watchedWindow
+    }
+    /// The programmes due a check: recently finished ones first, then Saved ones (films and one-offs never).
+    static func due(records: [WatchRecord], saved: [CatalogueShow], nextCheck: [String: Date], now: Date) -> [CatalogueShow] {
+        let finished = records.filter { awaitsNewEpisode($0, now: now) }.sorted { $0.updatedAt > $1.updatedAt }.compactMap(\.show)
+        var seen = Set<String>(), shows = [CatalogueShow]()
+        for show in finished + saved where !show.singleEpisode {
+            guard seen.insert(show.id).inserted else { continue }
+            if (nextCheck[show.id] ?? .distantPast) <= now { shows.append(show) }
+        }
+        return shows
+    }
+    /// What one fresh episode list means for a programme.
+    struct Outcome: Equatable {
+        /// The finished episode's history record gets this as its new episode.
+        var recordNext: CatalogueEpisode?
+        /// The Saved programme's new state (nil: unchanged).
+        var saved: SavedEpisodeAlert?
+    }
+    /// - A finished record with nothing after it (in the last six weeks, or any time for a Saved programme) gets the
+    ///   episode after the one finished, if there is one now.
+    /// - A Saved programme: the first check after it was saved notes its newest episode as the baseline, with no
+    ///   card. Later, the first episode after the baseline becomes its "New episode". A history record wins (no
+    ///   second card): the baseline just keeps up, so nothing already out returns as new if that card is removed.
+    static func outcome(record: WatchRecord?, isSaved: Bool, savedAt: Date?, alert: SavedEpisodeAlert?,
+                        fresh: CatalogueShow, now: Date) -> Outcome {
+        var result = Outcome()
+        if let record, record.completed, record.nextEpisode == nil, record.show?.singleEpisode != true,
+           isSaved || now.timeIntervalSince(record.updatedAt) < watchedWindow {
+            result.recordNext = EpisodeSequence.next(after: record.episode, in: fresh)
+        }
+        guard isSaved else { return result }
+        let newest = EpisodeSequence.newest(in: fresh)?.orderingOnly
+        // State from before the programme was (last) saved doesn't count: start again.
+        guard let alert, savedAt.map({ alert.since >= $0 }) ?? true else {
+            result.saved = SavedEpisodeAlert(baseline: newest, since: max(now, savedAt ?? now), updatedAt: now)
+            return result
+        }
+        var entry = alert
+        if record != nil {
+            entry.pending = nil; entry.latest = nil; entry.foundAt = nil
+            if let newest { entry.baseline = newest }
+        } else if !fresh.episodes.isEmpty {   // an empty list (nothing on iPlayer just now) changes nothing
+            if let pending = entry.pending, !fresh.episodes.contains(where: { $0.id == pending.id }) {
+                entry.pending = nil; entry.latest = nil; entry.foundAt = nil   // it has left iPlayer: look again
+            }
+            if entry.pending == nil {
+                if let found = firstNew(after: entry, in: fresh) {
+                    entry.pending = found; entry.latest = newest; entry.foundAt = now
+                } else if entry.baseline == nil {
+                    entry.baseline = newest   // episodes again, but none new: they become the baseline
+                }
+            }
+        }
+        if !sameState(entry, alert) { entry.updatedAt = now; result.saved = entry }
+        return result
+    }
+    /// The first episode after the baseline; without one (nothing was on iPlayer), the first released since then.
+    private static func firstNew(after alert: SavedEpisodeAlert, in show: CatalogueShow) -> CatalogueEpisode? {
+        if let baseline = alert.baseline { return EpisodeSequence.next(after: baseline, in: show) }
+        return EpisodeSequence.firstReleased(after: alert.since.addingTimeInterval(-86400), in: show)
+    }
+    private static func sameState(_ a: SavedEpisodeAlert, _ b: SavedEpisodeAlert?) -> Bool {
+        guard var b else { return false }
+        b.updatedAt = a.updatedAt
+        return a == b
+    }
+    /// Continue Watching, newest first: part-watched episodes, next and new episodes, and new episodes of Saved
+    /// programmes that have no history record of their own (the record's card wins). A finished episode with
+    /// nothing after it isn't shown: its record stays in history (resume points, sync) and its card comes back
+    /// when a new episode is found.
+    static func continueItems(records: [WatchRecord], alerts: [String: SavedEpisodeAlert], saved: [CatalogueShow]) -> [ContinueItem] {
+        var items = records.filter { !$0.completed || $0.nextEpisode != nil }.map(ContinueItem.record)
+        let historyIDs = Set(records.map(\.id))
+        var seen = Set<String>()
+        for show in saved where !historyIDs.contains(show.id) {
+            guard seen.insert(show.id).inserted, let alert = alerts[show.id], let episode = alert.pending else { continue }
+            items.append(.saved(show: show, alert: alert, episode: episode))
+        }
+        return items.enumerated().sorted { a, b in
+            a.element.sortDate != b.element.sortDate ? a.element.sortDate > b.element.sortDate : a.offset < b.offset
+        }.map(\.element)
+    }
+    /// Two Apple TVs' Saved new-episode states: per programme, the newest change wins.
+    static func merged(local: [String: SavedEpisodeAlert], remote: [String: SavedEpisodeAlert]) -> [String: SavedEpisodeAlert] {
+        var result = local
+        for (id, alert) in remote where result[id].map({ alert.updatedAt > $0.updatedAt }) ?? true { result[id] = alert }
+        return capped(result)
+    }
+    /// At most `alertLimit` programmes, keeping the most recently changed.
+    static func capped(_ alerts: [String: SavedEpisodeAlert]) -> [String: SavedEpisodeAlert] {
+        guard alerts.count > alertLimit else { return alerts }
+        let kept = alerts.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(alertLimit)
+        return Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+    }
+}
+
+/// One programme's background check, with what was known when it started: a result worked out away from the main
+/// thread is used only if nothing changed meanwhile.
+struct NewEpisodeCheck {
+    let show: CatalogueShow
+    let record: WatchRecord?
+    let isSaved: Bool
+    let savedAt: Date?
+    let alert: SavedEpisodeAlert?
+    let now: Date
+    func outcome(with fresh: CatalogueShow) -> NewEpisodes.Outcome {
+        NewEpisodes.outcome(record: record, isSaved: isSaved, savedAt: savedAt, alert: alert, fresh: fresh, now: now)
+    }
+}
+private enum NewEpisodeCheckResult {
+    case checked(CatalogueShow, NewEpisodes.Outcome)
+    case failed
+    /// Cancelled because playback started (or the check was stopped): not a failure.
+    case stopped
+}
+private enum NewEpisodeBatchEvent {
+    case done(String, NewEpisodeCheckResult)
+    case playbackStarted
+    case watcherStopped
+}
+/// Saved new-episode states as stored on this Apple TV; `updatedAt` is the synced record's time.
+private struct SavedAlertsFile: Codable {
+    var updatedAt: Date
+    var shows: [String: SavedEpisodeAlert]
+}
+
 @MainActor final class WatchHistory: ObservableObject {
     @Published private(set) var records: [WatchRecord] = []
     @Published private(set) var warning: String?
@@ -176,6 +427,19 @@ enum EpisodeSequence {
     private static var episodesKey: String { "episodeProgress-v1-" + ProfileStore.currentID }
     private static var episodesRemovedKey: String { "episodeProgress-removed-v1-" + ProfileStore.currentID }
     static let episodeLimit = 600
+    /// New episodes of Saved programmes (by programme id); see SavedEpisodeAlert and checkForNewEpisodes.
+    @Published private(set) var savedAlerts: [String: SavedEpisodeAlert] = [:]
+    /// The profile whose history is loaded (the new-episode check restarts when it changes).
+    @Published private(set) var profileID = ""
+    /// Time of this profile's synced Saved new-episode record, and whether it has changes the server hasn't had.
+    private var savedAlertsAt = Date(timeIntervalSinceReferenceDate: 0)
+    private(set) var savedAlertsNeedSync = false
+    private var lastAlertSync = Date.distantPast
+    /// When each programme is next due a new-episode check (this Apple TV only).
+    private var nextCheck: [String: Date] = [:]
+    private static var savedAlertsKey: String { "newEpisodeAlerts-v1-" + ProfileStore.currentID }
+    private static var checksKey: String { "newEpisodeChecks-v1-" + ProfileStore.currentID }
+    private static let savedAlertsRecordID = "newEpisodes"
     private var syncTask: Task<Void, Never>?
     private var lastSync = Date.distantPast
     private var observers: [NSObjectProtocol] = []
@@ -186,6 +450,13 @@ enum EpisodeSequence {
         startHASync()
     }
     private func loadLocal() {
+        profileID = ProfileStore.currentID
+        savedAlerts = [:]; savedAlertsAt = Date(timeIntervalSinceReferenceDate: 0); savedAlertsNeedSync = false
+        lastAlertSync = .distantPast; nextCheck = [:]
+        if let data = defaults.data(forKey: Self.savedAlertsKey), let file = try? JSONDecoder().decode(SavedAlertsFile.self, from: data) {
+            savedAlerts = file.shows; savedAlertsAt = file.updatedAt
+        }
+        if let data = defaults.data(forKey: Self.checksKey), let saved = try? JSONDecoder().decode([String: Date].self, from: data) { nextCheck = saved }
         records = []; removed = [:]
         if let data = defaults.data(forKey: Self.key) {
             do {
@@ -243,6 +514,8 @@ enum EpisodeSequence {
         let id = show?.id ?? episode.programme.showID ?? episode.id
         let completed = Self.isComplete(position: position, duration: duration, ended: ended)
         recordEpisode(episode.id, position: position, duration: duration, completed: completed, now: now)
+        // Watching a Saved programme clears its "New episode" card for good (its own record takes over).
+        if var alert = savedAlerts[id], alert.pending != nil { alert.acknowledge(at: now); setSavedAlert(alert, for: id) }
         if let old = records.first(where: { $0.id == id }), old.episode.id == episode.id,
            abs(old.position - position) < 0.5, old.completed == completed { return }
         var compact = show
@@ -317,6 +590,181 @@ enum EpisodeSequence {
                                                                removed: episodesRemoved.mapValues { $0.timeIntervalSinceReferenceDate }),
               profile == ProfileStore.currentID else { return }
         adoptEpisodes(episodeReply)
+        // Saved programmes' new episodes change rarely: sent when they have, else picked up every five minutes.
+        if savedAlertsNeedSync || Date().timeIntervalSince(lastAlertSync) > 300 { await syncSavedAlerts(profile: profile) }
+    }
+    /// Saved programmes' new-episode states travel as one record ("newEpisodes") of the existing "settings" kind
+    /// under the profile's own id, which older builds never send, so the server needs no change. The server keeps
+    /// whichever whole record is newer; the states inside are merged programme by programme here, and a merge the
+    /// server lacks goes back up on the next sync.
+    private func syncSavedAlerts(profile: String) async {
+        guard let shows = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(savedAlerts)) else { return }
+        let record: [String: Any] = ["id": Self.savedAlertsRecordID, "updatedAt": savedAlertsAt.timeIntervalSinceReferenceDate, "shows": shows]
+        guard let reply = await BeebSyncClient.exchange(kind: "settings", profile: profile, records: [record], removed: [:]),
+              profile == ProfileStore.currentID else { return }
+        lastAlertSync = Date()
+        adoptSavedAlerts(reply)
+    }
+    /// Merges the household's Saved new-episode states with this Apple TV's: per programme, the newest change wins.
+    func adoptSavedAlerts(_ reply: [String: Any]) {
+        guard let item = (reply["records"] as? [[String: Any]])?.first(where: { $0["id"] as? String == Self.savedAlertsRecordID }) else {
+            if !savedAlerts.isEmpty { savedAlertsNeedSync = true }
+            return
+        }
+        let remoteAt = Date(timeIntervalSinceReferenceDate: item["updatedAt"] as? Double ?? 0)
+        var remote: [String: SavedEpisodeAlert] = [:]
+        let decoder = JSONDecoder()
+        for (id, value) in item["shows"] as? [String: Any] ?? [:] {
+            guard let data = try? JSONSerialization.data(withJSONObject: value),
+                  let alert = try? decoder.decode(SavedEpisodeAlert.self, from: data) else { continue }
+            remote[id] = alert
+        }
+        let merged = NewEpisodes.merged(local: savedAlerts, remote: remote)
+        if merged != savedAlerts { savedAlerts = merged }
+        if merged == remote {
+            savedAlertsAt = remoteAt; savedAlertsNeedSync = false
+        } else {
+            // Newer than the server's copy, so it replaces it next time.
+            savedAlertsAt = max(Date(), remoteAt.addingTimeInterval(0.001)); savedAlertsNeedSync = true
+        }
+        persistSavedAlerts()
+    }
+    private func persistSavedAlerts() {
+        if let data = try? JSONEncoder().encode(SavedAlertsFile(updatedAt: savedAlertsAt, shows: savedAlerts)) {
+            defaults.set(data, forKey: Self.savedAlertsKey)
+        }
+    }
+    private func setSavedAlert(_ alert: SavedEpisodeAlert, for id: String) {
+        var alerts = savedAlerts
+        alerts[id] = alert
+        savedAlerts = NewEpisodes.capped(alerts)
+        savedAlertsAt = max(Date(), savedAlertsAt.addingTimeInterval(0.001)); savedAlertsNeedSync = true
+        persistSavedAlerts()
+        scheduleHASync()
+    }
+    /// "Remove from Continue Watching" on a Saved programme's new episode: it comes back only for a later episode.
+    func dismissSavedAlert(_ id: String, now: Date = Date()) {
+        guard var alert = savedAlerts[id], alert.pending != nil else { return }
+        alert.acknowledge(at: now)
+        setSavedAlert(alert, for: id)
+    }
+
+    // MARK: - New episodes (quiet background check)
+    /// Looks for newer episodes of programmes finished in the last six weeks with nothing after them (not films or
+    /// one-offs) and of every Saved programme, each at most every three hours (a failed check is tried again after
+    /// half an hour). Two at a time, never while something plays (`busy`; checks under way are cancelled when
+    /// playback starts and tried again once it ends), and only for the profile it started with.
+    /// `fetch` returns a programme's current episode list; `keep` hears of programmes that now have a new-episode
+    /// card, with their fresh copy (so choosing the card can start at once).
+    func checkForNewEpisodes(saved: [CatalogueShow], savedAt: [String: Date] = [:],
+                             fetch: @escaping (CatalogueShow) async throws -> CatalogueShow,
+                             busy: @escaping @MainActor () -> Bool = { false },
+                             keep: @escaping @MainActor (CatalogueShow, String) -> Void = { _, _ in },
+                             clock: @escaping () -> Date = { Date() }) async {
+        let profile = ProfileStore.currentID
+        let savedIDs = Set(saved.map(\.id))
+        var queue = NewEpisodes.due(records: records, saved: saved, nextCheck: nextCheck, now: clock())
+        while !queue.isEmpty {
+            while busy() {
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+            }
+            guard !Task.isCancelled, profile == ProfileStore.currentID else { return }
+            let now = clock()
+            let checks = queue.prefix(NewEpisodes.concurrency).map { show in
+                NewEpisodeCheck(show: show, record: records.first(where: { $0.id == show.id }), isSaved: savedIDs.contains(show.id),
+                                savedAt: savedAt[show.id], alert: savedAlerts[show.id], now: now)
+            }
+            let results = await Self.run(checks, fetch: fetch, busy: busy)
+            guard !Task.isCancelled, profile == ProfileStore.currentID else { return }
+            for check in checks {
+                let id = check.show.id
+                switch results[id] {
+                case .checked(let fresh, let outcome)?:
+                    if applyCheck(fresh, for: id, isSaved: check.isSaved, savedAt: check.savedAt, now: now, precomputed: (check: check, outcome: outcome)) {
+                        keep(fresh, id)
+                    }
+                    nextCheck[id] = now.addingTimeInterval(NewEpisodes.checkInterval)
+                case .failed?:
+                    nextCheck[id] = now.addingTimeInterval(NewEpisodes.retryInterval)
+                case .stopped?, nil:
+                    continue   // stopped for playback: stays queued until it ends
+                }
+                queue.removeAll { $0.id == id }
+            }
+            saveChecks(now: now)
+            do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return }
+        }
+    }
+    /// One batch of checks together, off the main thread; if playback starts meanwhile, the requests still under way
+    /// are cancelled.
+    private static func run(_ checks: [NewEpisodeCheck], fetch: @escaping (CatalogueShow) async throws -> CatalogueShow,
+                            busy: @escaping @MainActor () -> Bool) async -> [String: NewEpisodeCheckResult] {
+        await withTaskGroup(of: NewEpisodeBatchEvent.self, returning: [String: NewEpisodeCheckResult].self) { group in
+            for check in checks {
+                group.addTask(priority: .utility) {
+                    do {
+                        let fresh = try await fetch(check.show)
+                        return .done(check.show.id, .checked(fresh, check.outcome(with: fresh)))
+                    } catch {
+                        return .done(check.show.id, Task.isCancelled ? .stopped : .failed)
+                    }
+                }
+            }
+            group.addTask(priority: .utility) {
+                while !Task.isCancelled {
+                    if await busy() { return .playbackStarted }
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+                return .watcherStopped
+            }
+            var results: [String: NewEpisodeCheckResult] = [:]
+            while let event = await group.next() {
+                switch event {
+                case .done(let id, let result):
+                    results[id] = result
+                    if results.count == checks.count { group.cancelAll() }   // all back: stop the watcher
+                case .playbackStarted:
+                    group.cancelAll()
+                case .watcherStopped:
+                    break
+                }
+            }
+            return results
+        }
+    }
+    /// Applies one programme's fresh episode list (see NewEpisodes.outcome) and returns whether the programme now
+    /// has a new-episode card. Never touches per-episode progress: nothing is marked watched.
+    @discardableResult
+    func applyCheck(_ fresh: CatalogueShow, for id: String, isSaved: Bool, savedAt: Date? = nil, now: Date = Date(),
+                    precomputed: (check: NewEpisodeCheck, outcome: NewEpisodes.Outcome)? = nil) -> Bool {
+        let record = records.first { $0.id == id }
+        let alert = savedAlerts[id]
+        let outcome: NewEpisodes.Outcome
+        if let precomputed, precomputed.check.record?.updatedAt == record?.updatedAt,
+           precomputed.check.record?.episode.id == record?.episode.id, precomputed.check.alert == alert {
+            outcome = precomputed.outcome
+        } else {
+            outcome = NewEpisodes.outcome(record: record, isSaved: isSaved, savedAt: savedAt, alert: alert, fresh: fresh, now: now)
+        }
+        if let next = outcome.recordNext, let index = records.firstIndex(where: { $0.id == id }) {
+            var updated = records[index]
+            updated.nextEpisode = next
+            updated.newEpisodeAt = now
+            // A hair newer, so household sync passes it on (older builds keep it and show "Up next"), while anything
+            // really newer from the other Apple TV, such as starting the new episode there, still wins.
+            updated.updatedAt = updated.updatedAt.addingTimeInterval(0.001)
+            records[index] = updated
+            persist()
+        }
+        if let changed = outcome.saved { setSavedAlert(changed, for: id) }
+        if let current = records.first(where: { $0.id == id }) { return current.hasNewEpisode }
+        return isSaved && savedAlerts[id]?.pending != nil
+    }
+    /// When a programme is next due a check (nil: due now).
+    func nextNewEpisodeCheck(for id: String) -> Date? { nextCheck[id] }
+    private func saveChecks(now: Date) {
+        nextCheck = nextCheck.filter { now.timeIntervalSince($0.value) < 30 * 86400 }
+        if let data = try? JSONEncoder().encode(nextCheck) { defaults.set(data, forKey: Self.checksKey) }
     }
     /// Per episode the newest change wins; Mark unwatched (a removal) wins over progress that isn't newer.
     func adoptEpisodes(_ reply: [String: Any]) {
@@ -347,7 +795,7 @@ enum EpisodeSequence {
         }
     }
     /// Merge the server's state with whatever changed locally while the request was in flight.
-    private func adopt(_ reply: [String: Any]) {
+    func adopt(_ reply: [String: Any]) {
         let decoder = JSONDecoder()
         let incoming: [WatchRecord] = (reply["records"] as? [Any] ?? []).compactMap { item in
             guard let data = try? JSONSerialization.data(withJSONObject: item) else { return nil }

@@ -166,7 +166,8 @@ enum BeebSyncClient {
         profiles.removeAll { $0.id == id }
         removed[id] = Date()
         let d = UserDefaults.standard
-        for key in ["continueWatching-v1-", "continueWatching-removed-v1-", "savedShows-v3-", "savedShows-meta-v1-"] { d.removeObject(forKey: key + id) }
+        for key in ["continueWatching-v1-", "continueWatching-removed-v1-", "savedShows-v3-", "savedShows-meta-v1-",
+                    "newEpisodeAlerts-v1-", "newEpisodeChecks-v1-"] { d.removeObject(forKey: key + id) }
         if startup == id { startup = "last" }
         if current == id { select(profiles[0].id) }
         saveList(); scheduleSync()

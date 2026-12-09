@@ -743,6 +743,7 @@ struct DiscoveryHome<Header: View>: View {
             #endif
         }
         .onDisappear { visible = false }
+        .modifier(NewEpisodeChecks(catalogue: catalogue, library: library))
         .onChange(of: rotationKey) { _, _ in recordBannerValidation() }
         .task(id: rotationKey) {
             guard !rotationKey.paused, rotationKey.count > 1 else { return }
@@ -894,6 +895,7 @@ private struct ClassicDiscoveryHome: View {
             guard state.heroFocusRequest > 0 else { return }; bannerFocused = true
         }
         .onDisappear { visible = false }
+        .modifier(NewEpisodeChecks(catalogue: catalogue, library: library))
         .onChange(of: rotationKey) { _, _ in recordBannerValidation() }
         .task(id: rotationKey) {
             guard !rotationKey.paused, rotationKey.count > 1 else { return }
