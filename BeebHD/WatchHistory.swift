@@ -272,8 +272,12 @@ enum ContinueItem: Identifiable {
 /// "New episode" in Continue Watching, as decisions without the network (WatchHistory.checkForNewEpisodes runs the
 /// checks): which programmes to check, what a fresh episode list means for them, and which cards to show.
 enum NewEpisodes {
-    /// Each programme is checked at most this often (the times are kept per profile, on each Apple TV).
-    static let checkInterval: TimeInterval = 3 * 3600
+    /// Each programme is checked at most this often (the times are kept per profile, on each Apple TV); while Beeb
+    /// stays open on Home it looks again this often too.
+    static let checkInterval: TimeInterval = 3600
+    /// When Beeb is opened or comes back to the front, every programme is checked again unless it was checked in
+    /// the last few minutes (so flicking in and out, or Control Centre, doesn't repeat the requests).
+    static let openingGap: TimeInterval = 5 * 60
     /// A failed check is tried again after this long.
     static let retryInterval: TimeInterval = 30 * 60
     /// A finished programme is watched for a new episode for this long; a Saved one always.
@@ -289,12 +293,14 @@ enum NewEpisodes {
             && now.timeIntervalSince(record.updatedAt) < watchedWindow
     }
     /// The programmes due a check: recently finished ones first, then Saved ones (films and one-offs never).
-    static func due(records: [WatchRecord], saved: [CatalogueShow], nextCheck: [String: Date], now: Date) -> [CatalogueShow] {
+    /// `opening`: Beeb has just been opened, so anything not checked in the last `openingGap` is due.
+    static func due(records: [WatchRecord], saved: [CatalogueShow], nextCheck: [String: Date], now: Date, opening: Bool = false) -> [CatalogueShow] {
+        let dueBy = opening ? now.addingTimeInterval(checkInterval - openingGap) : now
         let finished = records.filter { awaitsNewEpisode($0, now: now) }.sorted { $0.updatedAt > $1.updatedAt }.compactMap(\.show)
         var seen = Set<String>(), shows = [CatalogueShow]()
         for show in finished + saved where !show.singleEpisode {
             guard seen.insert(show.id).inserted else { continue }
-            if (nextCheck[show.id] ?? .distantPast) <= now { shows.append(show) }
+            if (nextCheck[show.id] ?? .distantPast) <= dueBy { shows.append(show) }
         }
         return shows
     }
@@ -651,19 +657,19 @@ private struct SavedAlertsFile: Codable {
 
     // MARK: - New episodes (quiet background check)
     /// Looks for newer episodes of programmes finished in the last six weeks with nothing after them (not films or
-    /// one-offs) and of every Saved programme, each at most every three hours (a failed check is tried again after
-    /// half an hour). Two at a time, never while something plays (`busy`; checks under way are cancelled when
+    /// one-offs) and of every Saved programme, each at most every hour (a failed check is tried again after
+    /// half an hour), or, when `opening` (Beeb has just been opened), anything not checked in the last few minutes. Two at a time, never while something plays (`busy`; checks under way are cancelled when
     /// playback starts and tried again once it ends), and only for the profile it started with.
     /// `fetch` returns a programme's current episode list; `keep` hears of programmes that now have a new-episode
     /// card, with their fresh copy (so choosing the card can start at once).
-    func checkForNewEpisodes(saved: [CatalogueShow], savedAt: [String: Date] = [:],
+    func checkForNewEpisodes(saved: [CatalogueShow], savedAt: [String: Date] = [:], opening: Bool = false,
                              fetch: @escaping (CatalogueShow) async throws -> CatalogueShow,
                              busy: @escaping @MainActor () -> Bool = { false },
                              keep: @escaping @MainActor (CatalogueShow, String) -> Void = { _, _ in },
                              clock: @escaping () -> Date = { Date() }) async {
         let profile = ProfileStore.currentID
         let savedIDs = Set(saved.map(\.id))
-        var queue = NewEpisodes.due(records: records, saved: saved, nextCheck: nextCheck, now: clock())
+        var queue = NewEpisodes.due(records: records, saved: saved, nextCheck: nextCheck, now: clock(), opening: opening)
         while !queue.isEmpty {
             while busy() {
                 do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }

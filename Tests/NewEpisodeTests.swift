@@ -51,7 +51,15 @@ final class KeptShows { var ids: [String] = [] }
         var due = NewEpisodes.due(records: [record(drama, e2, at: now - 3600), longAgo], saved: [compact(followed), compact(drama), compact(film)], nextCheck: [:], now: now)
         precondition(due.map(\.id) == ["b0000001", "b0000002"], "Finished programmes first, then Saved ones, each once; never films; long-finished ones only when Saved")
         due = NewEpisodes.due(records: [record(drama, e2, at: now - 3600)], saved: [compact(followed)], nextCheck: ["b0000001": now + 600, "b0000002": now - 1], now: now)
-        precondition(due.map(\.id) == ["b0000002"], "A programme checked in the last three hours waits its turn")
+        precondition(due.map(\.id) == ["b0000002"], "A programme checked in the last hour waits its turn")
+        // Opening Beeb: anything not checked in the last few minutes is due, however recently its hour started.
+        let checkedAt: (TimeInterval) -> Date = { ago in now - ago + NewEpisodes.checkInterval }
+        due = NewEpisodes.due(records: [record(drama, e2, at: now - 3600)], saved: [compact(followed)],
+                              nextCheck: ["b0000001": checkedAt(20 * 60), "b0000002": checkedAt(2 * 60)], now: now, opening: true)
+        precondition(due.map(\.id) == ["b0000001"], "Opening Beeb checks a programme checked 20 minutes ago, not one checked 2 minutes ago")
+        due = NewEpisodes.due(records: [record(drama, e2, at: now - 3600)], saved: [compact(followed)],
+                              nextCheck: ["b0000001": checkedAt(20 * 60), "b0000002": checkedAt(2 * 60)], now: now)
+        precondition(due.isEmpty, "Without opening, both wait for their hour")
 
         // A watched programme: the episode after the one finished, once it's out.
         let finished = record(drama, e2, at: now - 7 * day)
@@ -221,7 +229,7 @@ final class KeptShows { var ids: [String] = [] }
         precondition(Set(log.all) == ["b0000001", "b0000002", "b0000013"] && log.all.count == 3, "Each due programme is checked once")
         precondition(runner.records[0].hasNewEpisode && kept.ids == ["b0000001"], "The finished programme gets its new episode, kept in memory for a quick start")
         precondition(runner.savedAlerts["b0000002"]?.baseline?.id == s2.id && runner.savedAlerts["b0000002"]?.pending == nil, "The Saved programme gets its baseline")
-        precondition(runner.nextNewEpisodeCheck(for: "b0000002") == now + NewEpisodes.checkInterval, "Checked again in three hours")
+        precondition(runner.nextNewEpisodeCheck(for: "b0000002") == now + NewEpisodes.checkInterval, "Checked again in an hour")
         precondition(runner.nextNewEpisodeCheck(for: "b0000013") == now + NewEpisodes.retryInterval, "A failed check is tried again in half an hour")
         log.reset(); clock.now = now + 600
         await runner.checkForNewEpisodes(saved: savedList, fetch: fetch, clock: { clock.now })
@@ -240,7 +248,7 @@ final class KeptShows { var ids: [String] = [] }
         await playing.value
         precondition(log.all.isEmpty, "Nothing is fetched while something plays")
         await runner.checkForNewEpisodes(saved: savedList, fetch: fetch, clock: { clock.now })
-        precondition(Set(log.all) == ["b0000002", "b0000013"], "After three hours the Saved programmes are checked again (the watched one already has its new episode)")
+        precondition(Set(log.all) == ["b0000002", "b0000013"], "After an hour the Saved programmes are checked again (the watched one already has its new episode)")
         print("PASS: new-episode candidates and throttling, watched and Saved new episodes, baselines, placeholders gone, card order, persistence, sync merge, background check")
     }
 }
