@@ -79,14 +79,17 @@ struct ContinueWatchingRow: View {
     }
 }
 /// Home: a quiet look for new episodes (WatchHistory.checkForNewEpisodes) a little after Home appears or the app
-/// comes back to the front, so start-up and a straight-away pick from Continue Watching go first. It stops when Home
-/// goes or leaves the front, or the profile changes.
+/// comes back to the front, so start-up and a straight-away pick from Continue Watching go first, then every hour
+/// while Beeb stays open on Home. Opening Beeb checks everything not checked in the last few minutes; otherwise each
+/// programme waits an hour between checks. It stops when Home goes or leaves the front, or the profile changes.
 struct NewEpisodeChecks: ViewModifier {
     let catalogue: CatalogueStore
     let library: Library
     @EnvironmentObject private var history: WatchHistory
     @Environment(\.scenePhase) private var phase
     @Environment(\.beebTabActive) private var tabActive
+    /// Beeb has been launched or brought back to the front since the last check.
+    @State private var opened = true
     func body(content: Content) -> some View {
         content.task(id: "\(phase == .active && tabActive)-\(history.profileID)") {
             #if DEBUG
@@ -95,11 +98,18 @@ struct NewEpisodeChecks: ViewModifier {
             guard phase == .active, tabActive else { return }
             do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
             let store = catalogue
-            await history.checkForNewEpisodes(saved: library.saved, savedAt: library.savedDates,
-                                              fetch: { show in try await store.latest(show) },
-                                              busy: { PlaybackActivity.active },
-                                              keep: { fresh, id in store.remember(fresh, for: id) })
+            while !Task.isCancelled {
+                let opening = opened
+                opened = false
+                await history.checkForNewEpisodes(saved: library.saved, savedAt: library.savedDates, opening: opening,
+                                                  fetch: { show in try await store.latest(show) },
+                                                  busy: { PlaybackActivity.active },
+                                                  keep: { fresh, id in store.remember(fresh, for: id) })
+                // Still open on Home: look again in an hour.
+                do { try await Task.sleep(nanoseconds: UInt64(NewEpisodes.checkInterval * 1_000_000_000)) } catch { return }
+            }
         }
+        .onChange(of: phase) { _, now in if now == .active { opened = true } }
     }
 }
 /// Works out which episode a Continue Watching entry should play: the same
